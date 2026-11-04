@@ -273,10 +273,16 @@ class MemoryGuard:
         self._last_log = 0.0
         self._last_trim = 0.0
         self._reducers: list[Callable[[bool], None]] = []
+        self._offload: Any = None   # [v16] OffloadManager (OOM時のデモーション)
         self.history: list[MemSnapshot] = []
         self.warnings: list[str] = []
         self.mitigations = 0
         self.oom_events = 0
+
+    def set_offload(self, mgr: Any) -> None:
+        """[v16] 階層オフロードマネージャを登録する (CUDA OOM時に
+        VRAM上の重みをDRAMへ降格させる)。"""
+        self._offload = mgr
 
     def periodic_trim(self, force: bool = False) -> None:
         """[v7] 定期的なガベージコレクション + ヒープのOS返却。
@@ -350,6 +356,8 @@ class MemoryGuard:
         if status == "critical":
             # [v7] 危険時: INT4重みキャッシュを段階的に縮小する。境界キャッシュは
             # OOM再試行時のみ失う (評価構造の再構築は高コストのため・条件①)。
+            # [v16] オフロード実行では VRAM上の重みをDRAMへ降格する
+            # (CUDA OOMで停止しないための実行中デモーション)。
             self.mitigate(hard=False)
             try:
                 from .quant4 import PackedInt4Linear
@@ -357,6 +365,11 @@ class MemoryGuard:
                     PackedInt4Linear.shrink_weight_cache(0.5)
             except Exception:
                 pass
+            if self._offload is not None and self.device.startswith("cuda"):
+                try:
+                    self._offload.handle_oom()
+                except Exception:
+                    pass
         elif status == "ok":
             # [v5] 空きRAMが回復したらINT4重みキャッシュ予算を段階的に引き上げる
             # (初期が部分キャッシュだった場合、徐々に全レイヤbf16化へ近づける)
@@ -374,8 +387,17 @@ class MemoryGuard:
             if budget <= 0 or target <= budget:
                 return
             step = 1 << 30   # +1GBずつ
-            # 成長の条件: 現在の空きRAM - 安全マージン > 予算+step
-            if s.ram_avail - 2.0 > (budget + step) / (1024 ** 3):
+            # 成長の条件: 現在の空き - 安全マージン > 予算+step
+            # [v16] CUDA実行ではキャッシュはVRAMに置かれるため空きVRAMで
+            # 判定する (v1.5まではRAM判定だったためGPU実行で誤拡大していた)
+            if self.device.startswith("cuda"):
+                vfree, _ = vram_free_gb(self.device)
+                avail_now = vfree
+                margin = 0.8
+            else:
+                avail_now = s.ram_avail
+                margin = 2.0
+            if avail_now - margin > (budget + step) / (1024 ** 3):
                 new_budget = min(target, budget + step)
                 PackedInt4Linear.set_weight_cache_budget(new_budget)
                 _safe_print(tr("memguard_budget_grow", gb=new_budget / (1024 ** 3)))
@@ -389,7 +411,11 @@ class MemoryGuard:
         self._reducers.append(fn)
 
     def mitigate(self, hard: bool = True) -> None:
-        """メモリ削減を実行する。hard=Trueならキャッシュ類も解放する。"""
+        """メモリ削減を実行する。hard=Trueならキャッシュ類も解放する。
+
+        [v16] CUDA実行ではオフロードマネージャのデモーション (VRAM→DRAM)
+        も行う。
+        """
         self.mitigations += 1
         gc.collect()
         malloc_trim()
@@ -403,6 +429,11 @@ class MemoryGuard:
                 torch.cuda.empty_cache()
             except Exception:
                 pass
+            if self._offload is not None:
+                try:
+                    self._offload.handle_oom()
+                except Exception:
+                    pass
         if hard:
             try:
                 from .quant4 import PackedInt4Linear

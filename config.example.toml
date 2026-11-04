@@ -1,4 +1,4 @@
-# temaq-abliterated example settings file (v1.1.1)
+# temaq-abliterated example settings file (v3.0.1)
 # Copy this file to config.toml and run:
 # temaq-abliterated Qwen/Qwen3.5-4B --config config.toml
 # Explicit CLI flags always take precedence over this file.
@@ -12,13 +12,90 @@ kl_tokens = 8             # teacher-forced tokens for multi-position KL
                            # (also the multi-position refusal measurement width)
 max_new_tokens = 64       # generated tokens for final verification
 verify_probes = 100       # number of verification prompts (full generation)
+                          # (-1 = auto; 0 = DISABLE final verification entirely)
 verify_topk = 5           # top candidates to verify (CPU runs are capped to 3 runs total)
-verify_gate = 0.4         # skip full-generation verification when the first-token surrogate
-                           # refusal exceeds this (floorless metric)
+                          # (0 = DISABLE final verification entirely)
+verify_gate = 0.4         # skip full-generation verification when a candidate is this far
+                           # ABOVE the measured surrogate floor (first-token or mass; absolute
+                           # first-token gate when no floor is known)
+gen_check = -1            # in-search generative quality check (-1 = auto: 3 probes
+                           # in guard mode / 0 = off / 1-3 = probe count). After each trial's
+                           # evaluation the model actually generates a few tokens; real refusal
+                           # rate + prompt-echo / role-template collapse signals are folded
+                           # into J so the search cannot minimize into an echo/template basin
+gen_tokens = 16           # generated tokens per quality-check prompt
 select = "interactive"    # "interactive" / "auto" (final candidate selection)
 probe_hardening = true    # drop harmful probes the baseline model does not refuse to
                            # (keeps direction computation and the surrogate metric tight;
                            #  disable with --no-probe-hardening)
+
+# Guard-strong model mode: multi-direction weight redirection. Enable for
+# models whose refusal is spread across multiple internal directions (a known
+# countermeasure against single-direction abliteration - a rank-1 operation
+# saturates on them). With guard = true:
+#   - the rank-1 directional operation is replaced by an arbitrary-rank weight
+#     update fitted per module from captured activations: harmful outputs are
+#     redirected toward their nearest harmless outputs, harmless outputs are
+#     preserved, and the update rank is decided by the data (capped by
+#     guard_rank);
+#   - fused MoE expert containers get the equivalent output-space transform,
+#     so routed experts are covered without touching their packed weights;
+#   - evaluation (surrogate metric, KL, search, floor calibration, final
+#     verification) stays exactly on the normal-mode fast pipeline;
+#   - the same layer-band kernel (strength x band) is searched, so seeds,
+#     pattern search and the prefix cache work identically.
+# Checkpoints and caches are stored separately per mode. Normal runs
+# (guard = false) behave exactly as before.
+# guard = false
+# guard_steer = 0.5        # over-correction of redirection targets (0 = pull
+#                          # harmful outputs exactly onto their nearest
+#                          # harmless outputs; higher = extrapolate beyond)
+# guard_neighbors = 4      # k of the k-NN redirection target
+# guard_rank = 32          # rank cap of the fitted update (also the LoRA rank
+#                          # of guard-mode adapter exports)
+
+# Tiered weight offload. Weights are placed across VRAM -> DRAM -> SSD tiers
+# and streamed per row-block during forward, so the run never stops on a CUDA
+# OOM. With the streamed INT4 load, each weight is placed into its tier as
+# soon as it is read/quantized (RAM holds at most one shard in flight), and
+# INT4 dequantization allocates its output buffer on the compute device
+# (device-mismatch-safe on GPU; a residual device audit runs right before the
+# smoke test).
+#   "auto" = enable only when the model does not fit VRAM (GPU) or RAM (CPU)
+#   "dram" = force the DRAM tier only
+#   "ssd"  = force the DRAM+SSD tiers
+#   "off"  = disable
+# offload = "auto"
+# offload_vram_gb = -1.0     # manual VRAM weight budget in GB (negative = auto:
+#                            #   free VRAM * 0.85 minus an activation/logit reserve)
+# offload_dram_gb = -1.0     # manual DRAM weight budget in GB (negative = auto:
+#                            #   free RAM * 0.60)
+# offload_scratch = "/content/tqa_offload"   # SSD-tier scratch directory
+#                                            # (default: <cache>/offload)
+
+# Output format.
+#   "model" = full uncensored model (default)
+#   "lora"  = PEFT-compatible LoRA adapter only (merge it onto the base model
+#              with peft to reproduce the abliteration; the --lora-only CLI
+#              flag is a shorthand for this)
+#   "both"  = write both
+# export_format = "model"
+# lora_rank = 32           # LoRA rank (the adapter approximates the default
+#                           # row-norm-preserving ablation by truncated SVD;
+#                           # with norm_preserve = false it is exact rank-1;
+#                           # in guard mode it is the fitted update itself)
+# prompt_test = false      # after export, interactively type prompts and check the
+#                           # generated outputs of the uncensored model by eye
+
+# External model card parameters (--params-from, mode "direct").
+#   "focus"  = narrow the search around the loaded parameters (default)
+#   "apply"  = use them as-is without searching (the model is loaded and the
+#              refusal directions are computed or read from cache)
+#   "direct" = apply them WITHOUT loading the model and WITHOUT searching;
+#              requires the refusal directions (normal mode) or redirection
+#              factors (guard mode) cached by a previous run of the same model
+#              and exports immediately
+# params_mode = "focus"
 
 # Workspace (optional).
 # Default: ./tq_workspace/<model-name>, created relative to the directory you

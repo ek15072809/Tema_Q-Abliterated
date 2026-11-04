@@ -139,10 +139,15 @@ def parse_model_card(source: str) -> ParsedCard:
                 entry[kindkey].append(0.0)
             entry[kindkey][idx] = num
             continue
-        mm = re.match(r"^(attn\.o_proj|mlp\.down_proj)\.(max_weight|max_weight_position|min_weight|min_weight_distance)$", key)
+        mm = re.match(r"^(attn\.o_proj|mlp\.down_proj)\.(max_weight|max_weight_position|min_weight|min_weight_distance|kernel_shape)$", key)
         if mm:
             comp, name = mm.group(1), mm.group(2)
             card.format = card.format or "single"
+            if name == "kernel_shape":
+                shape = val.strip().lower()
+                if shape in ("cosine", "flat"):
+                    card.single.setdefault(comp, {})[name] = shape
+                continue
             try:
                 num = float(val.split(":")[-1])
             except ValueError:
@@ -156,18 +161,23 @@ def parse_model_card(source: str) -> ParsedCard:
 
 
 def _hat_kernel_to_params(max_weight: float, max_weight_position: float,
-                          min_weight: float, min_weight_distance: float) -> KernelParams:
-    """外部形式 (線形ハットカーネル) を本ツール形式 (コサインバンプ) へ変換する。
+                          min_weight: float, min_weight_distance: float,
+                          shape: str = "cosine") -> KernelParams:
+    """外部形式 (線形ハットカーネル) を本ツール形式へ変換する。
 
     対応関係: 中心=位置 / 半径=距離 / 強度=最大重み。
     外部形式はバンド端でも min_weight>0 の値を持つが、本ツールのカーネルは
     端で0に到達する。平均的な効き具合を合わせるため、強度を
     (max_weight + min_weight)/2 で丸めた中心強度として近似する。
+    カードが kernel_shape を記録している場合はその形状を復元する
+    (flat は帯内一様・cosine は端で0に達する。復元しないと帯端の層が
+    誤って摂動対象から外れる)。
     """
     center = float(max_weight_position)
     radius = max(1.0, float(min_weight_distance))
     strength = max(0.0, float(max_weight))
-    return KernelParams(center=center, radius=radius, strength=strength)
+    shape = shape if shape in ("cosine", "flat") else "cosine"
+    return KernelParams(center=center, radius=radius, strength=strength, shape=shape)
 
 
 def card_to_params(card: ParsedCard, n_layers: int) -> AblationParams:
@@ -188,7 +198,8 @@ def card_to_params(card: ParsedCard, n_layers: int) -> AblationParams:
             pass
         kernels[internal] = _hat_kernel_to_params(
             kv.get("max_weight", 0.0), kv.get("max_weight_position", n_layers * 0.7),
-            kv.get("min_weight", 0.0), kv.get("min_weight_distance", n_layers * 0.3))
+            kv.get("min_weight", 0.0), kv.get("min_weight_distance", n_layers * 0.3),
+            shape=kv.get("kernel_shape", "cosine"))
 
     mode = "per_layer" if card.direction_index is None else "global"
     di = 0.0 if card.direction_index is None else card.direction_index

@@ -51,8 +51,20 @@ class TargetModule:
     weight_attr: str = "weight"     # nn.Linear互換は "weight"
     fused: bool = False             # 3D融合専門家 (E, out, in)
     n_experts: int = 0
+    # [v2.2.1] INT4化された融合専門家コンテナ (PackedInt4FusedExperts)
+    # に対する出力フック摂動対象であること (探索でexpert_hook=Trueの
+    # エンジンから使用・全モード)。weight() は packed重みでは使えないため、
+    # このフラグが立った対象はフック以外の経路 (exact書き換え等) では
+    # 扱わない。書き出し時は norm_preserve 強制オフのスコープ指定に使われる。
+    pack_hook: bool = False
 
     def weight(self) -> torch.Tensor:
+        # [v16] オフロードラッパー (OffloadLinear / PackedInt4Linear /
+        # OffloadEmbedding) の ``weight`` は meta テンソル (形状/dtype参照用)。
+        # 実体は tqa_real_weight() が返す (RAM/SSD上のバッキング)。
+        getter = getattr(self.module, "tqa_real_weight", None)
+        if callable(getter) and self.weight_attr == "weight":
+            return getter()
         w = getattr(self.module, self.weight_attr, None)
         if w is None:
             raise RuntimeError(tr("module_no_weight", t=type(self.module).__name__))
@@ -292,3 +304,63 @@ def module_weight(module: nn.Module | TargetModule) -> torch.Tensor:
 def module_weight_is_float(module: nn.Module | TargetModule) -> bool:
     w = module_weight(module)
     return w.dtype in (torch.float32, torch.float64)
+
+
+def revalidate_targets(model: nn.Module, registry: "ComponentRegistry") -> int:
+    """INT4化で入れ替わった融合専門家コンテナを再登録する (全モードで常時実行)。
+
+    背景: メモリ自動調整 (modelio) は融合3D専門家が摂動対象でも、bf16保持が
+    メモリ的に不可能なときは対象から外して PackedInt4FusedExperts へINT4化
+    する。従来このとき対象マップからも削除していたため、探索が触れるMLP
+    経路は「共有専門家downのみ」になり、ルーティング専門家
+    (A2B MoEでMLP計算の大部分) が摂動から完全に漏れていた。
+    (融合専門家ブロックが「対象から除外」されると、ルーティング専門家が
+     摂動から完全に漏れて拒否率が下がらなくなる)
+
+    [v2.2.1] 本関数は全モードから常時呼ばれる (cli)。PackedInt4FusedExperts が
+    1つも無いモデルでは何もせず 0 を返す。マップに載っていない重み付き融合
+    専門家コンテナを mlp_down 対象として再登録する (pack_hook=True)。
+    INT4パック上では rank-1書き換えができないため、これらは
+    engine.expert_hook=True (探索の両モードで有効) のときに
+    出力フックで摂動される:
+
+        y' = y - w·v·(vᵀy)   (y = 全ルーティング専門家の寄与和)
+
+    これは各専門家の down 行列を同一 (v, w) でrank-1直交化した場合と
+    数学的に完全等価 (engine._ExpertHookSpec 参照)。追加メモリは
+    ほぼゼロ (スペック1本 + 出力1テンソルのfp32一時)。
+
+    戻り値: 新規登録した対象数。
+    """
+    try:
+        from .quant4 import PackedInt4FusedExperts
+    except Exception:
+        return 0
+    n_added = 0
+    for li in range(registry.n_layers):
+        layer = registry.layers[li]
+        mlp = getattr(layer, "mlp", None)
+        # Qwen3.5等: mlp.experts / (Gemma4-MoE: layer.experts) /
+        # (Lfm2Moe: feed_forward.experts)
+        containers = [mlp]
+        containers.append(layer)
+        for host in containers:
+            if host is None:
+                continue
+            experts = getattr(host, "experts", None)
+            if not isinstance(experts, PackedInt4FusedExperts):
+                continue
+            existing = registry.map.setdefault("mlp_down", {}).setdefault(li, [])
+            if any(id(tm.module) == id(experts) for tm in existing):
+                continue
+            # スワップで置き換わった旧コンテナへの参照 (モデル木から切れた
+            # TargetModule) は除く — 残すとengineが二重に摂動対象を見る
+            # (detachedモジュールへの書き換えは無意味・メモリのみ消費)。
+            existing[:] = [tm for tm in existing
+                           if not (tm.fused and not tm.pack_hook)]
+            existing.append(TargetModule(
+                module=experts, weight_attr="down_proj",
+                fused=True, n_experts=int(experts.num_experts),
+                pack_hook=True))
+            n_added += 1
+    return n_added

@@ -181,7 +181,13 @@ def dequant_int4(packed: torch.Tensor, scale: torch.Tensor, group_size: int,
     n = packed.to(torch.int16)          # (out, P)
     lo = (n & 0x0F).sub_(8)             # -8..7  (in-place)
     hi = ((n >> 4) & 0x0F).sub_(8)      # -8..7
-    w = torch.empty((out_f, total_in), dtype=dtype)
+    # [v162] 復号先バッファは packed と同じデバイスに作る。GPU実行では
+    # 呼び出し側 (PackedInt4FusedExperts._slice / dequantized_weight) が
+    # 行チャンクを計算デバイスへ転送済みのため、device省略時の既定 (CPU)
+    # だと w.mul_(scale) が cuda:0 × cpu のデバイス不一致になり
+    # オフロードスモークテストが失敗していた (CPU実行では発現しない。
+    # Colab T4 + 67GB MoE で v1.6.1 が停止した原因)。
+    w = torch.empty((out_f, total_in), dtype=dtype, device=packed.device)
     pair = w.view(out_f, P, 2)          # pair[..., 0] = 偶数列, pair[..., 1] = 奇数列
     pair[..., 0].copy_(lo)
     pair[..., 1].copy_(hi)
@@ -237,6 +243,10 @@ class PackedInt4Linear(nn.Module):
             self.register_buffer("bias", bias.detach().to(dev).clone(), persistent=False)
         else:
             self.bias = None
+        # [v16] 階層オフロード (VRAM/DRAM/SSD) 状態。既定はバッファの置かれている
+        # デバイスそのまま (= 従来動作)。
+        self._qstore = None    # DiskTensorRef (qweightがSSD層にあるとき)
+        self._sstore = None    # DiskTensorRef (scaleがSSD層にあるとき)
         self._wcache: torch.Tensor | None = None
         self._wcache_bytes = 0
         self._last_use = 0
@@ -271,6 +281,8 @@ class PackedInt4Linear(nn.Module):
             obj.register_buffer("bias", bias.detach().to(dev).clone(), persistent=False)
         else:
             obj.bias = None
+        obj._qstore = None
+        obj._sstore = None
         obj._wcache = None
         obj._wcache_bytes = 0
         obj._last_use = 0
@@ -299,6 +311,92 @@ class PackedInt4Linear(nn.Module):
                             dtype=self._weight_dtype, device="meta")
             self.__dict__["_weight_meta"] = w
         return w
+
+    # ------------------------------------------------------------ [v16] 階層移動
+
+    def _ngroups(self) -> int:
+        """スケール列数 (バッファ/ストアに依らず計算)。"""
+        return max(1, (self.in_features + self.pad) // self.group_size)
+
+    def tqa_to_device(self, device: str) -> bool:
+        """[v16] パック済み重みを計算デバイスへ移動 (Tier 1→0)。OOM時 False。"""
+        if self._qstore is not None or self._sstore is not None:
+            return False   # SSD層からの直接昇格は非対応 (再ロードで対応)
+        try:
+            self.qweight = self.qweight.to(device)
+            self.scale = self.scale.to(device)
+            # [v162] biasも一緒に移動する (置き去りにすると高速経路の
+            # F.linear(x, W, b) で cuda:0 × cpu の不一致になる)
+            if self.bias is not None and self.bias.device != self.qweight.device:
+                self.bias = self.bias.to(device)
+            if self._wcache is not None and self._wcache.device != self.qweight.device:
+                self._drop_cache()
+            return True
+        except Exception as e:  # noqa: BLE001
+            from .offload import is_cuda_oom
+            if is_cuda_oom(e):
+                from .offload import cuda_empty_cache
+                cuda_empty_cache()
+                return False
+            raise
+
+    def tqa_to_cpu(self) -> None:
+        """[v16] パック済み重みをCPU RAMへ移動 (Tier 0→1 / 2→1)。"""
+        if self._qstore is not None:
+            self.qweight = self._qstore.read_all().clone()
+            self._qstore = None
+        elif str(self.qweight.device) != "cpu":
+            self.qweight = self.qweight.cpu()
+        if self._sstore is not None:
+            self.scale = self._sstore.read_all().clone()
+            self._sstore = None
+        elif str(self.scale.device) != "cpu":
+            self.scale = self.scale.cpu()
+        if self.bias is not None and str(self.bias.device) != "cpu":
+            self.bias = self.bias.cpu()          # [v162] qweightと同じ層へ
+        if self._wcache is not None and str(self._wcache.device) != "cpu":
+            self._drop_cache()
+
+    def tqa_to_disk(self, store) -> None:
+        """[v16] パック済み重みをSSD層へ移動 (Tier →2)。
+
+        qweight はファイルへ書き出してバッファを解放する。scale は
+        全体が小さい (packedの約6%) ためCPU RAMに残す (forward毎の
+        転送が軽量なため)。
+        """
+        if self._qstore is not None:
+            return
+        self._qstore = store.write_tensor(self.qweight.cpu())
+        self._qstore_shape = tuple(self.qweight.shape)
+        del self._buffers["qweight"]
+        self.__dict__["qweight"] = None   # 属性参照はNone (ガードは_qstore優先)
+        self._drop_cache()
+        import gc as _gc
+        _gc.collect()
+
+    def tqa_home(self) -> str:
+        """[v16] 現在のホーム層 ("gpu"=バッファが計算デバイス / "cpu" / "disk")。"""
+        if self._qstore is not None:
+            return "disk"
+        if str(self.qweight.device).startswith("cuda"):
+            return "gpu"
+        return "cpu"
+
+    def _packed_rows_on(self, r0: int, r1: int, dev: torch.device) -> torch.Tensor:
+        """[v16] packed行チャンクを dev 上へ (SSD/DRAM → 計算デバイス)。"""
+        if self._qstore is not None:
+            t = self._qstore.read_rows(r0, r1)
+            return t.to(dev) if t.device != dev else t
+        t = self.qweight[r0:r1]
+        return t.to(dev) if t.device != dev else t
+
+    def _scale_rows_on(self, r0: int, r1: int, dev: torch.device) -> torch.Tensor:
+        """[v16] scale行チャンクを dev 上へ。"""
+        if self._sstore is not None:
+            t = self._sstore.read_rows(r0, r1)
+            return t.to(dev) if t.device != dev else t
+        t = self.scale[r0:r1]
+        return t.to(dev) if t.device != dev else t
 
     # ------------------------------------------------------------ 統計 (v5)
 
@@ -433,40 +531,124 @@ class PackedInt4Linear(nn.Module):
         state["used"] += nbytes
         state["mods"].append(weakref.ref(self))
 
+    def _offload_qweight(self) -> torch.Tensor | None:
+        """[v16] qweightの実体 (バッファまたはインスタンス属性)。無ければNone。"""
+        qw = self.__dict__.get("qweight")
+        if qw is None:
+            qw = self._buffers.get("qweight")
+        return qw
+
+    def _is_offloaded(self, x: torch.Tensor) -> bool:
+        """[v16] このモジュールが入力と別階層にある (オフロード経路が必要) か。"""
+        if self._qstore is not None:
+            return True
+        qw = self._offload_qweight()
+        return qw is not None and qw.device != x.device
+
     def dequantized_weight(self, dtype: torch.dtype | None = None,
-                           use_cache: bool = True) -> torch.Tensor:
-        """完全な (out, in) 重みを返す (キャッシュ経路・エクスポート互換)。"""
+                           use_cache: bool = True,
+                           device: torch.device | str | None = None) -> torch.Tensor:
+        """完全な (out, in) 重みを返す (キャッシュ経路・エクスポート互換)。
+
+        [v16] device指定時はそのデバイス上で脱量子化する (オフロード
+        モジュール: DRAM/SSDのpackedを計算デバイスへ一時的に上げて
+        復号し、キャッシュもそのデバイスに置く)。
+        """
         dt = dtype or self.scale.dtype
+        dev = torch.device(device) if device is not None else None
+        cache_dev = (dev if dev is not None
+                     else (torch.device("cpu") if self._qstore is not None
+                           else self._offload_qweight().device))
         if use_cache and self._wcache is not None \
-                and self._wcache.dtype == dt and self._wcache.device == self.qweight.device:
+                and self._wcache.dtype == dt and self._wcache.device == cache_dev:
             PackedInt4Linear._CLOCK += 1
             self._last_use = PackedInt4Linear._CLOCK
             self._hits += 1
             return self._wcache
         self._misses += 1
         self._demand = getattr(self, "_demand", 0) + 1
-        W = dequant_int4(self.qweight, self.scale, self.group_size,
+        q = (self._qstore.read_all() if self._qstore is not None
+             else self._offload_qweight())
+        s = (self._sstore.read_all() if self._sstore is not None
+             else self.scale)
+        if dev is not None:
+            if q.device != dev:
+                q = q.to(dev)
+            if s.device != dev:
+                s = s.to(dev)
+        W = dequant_int4(q, s, self.group_size,
                          self.out_features, self.in_features, dt, self.pad)
         if use_cache:
             self._drop_cache()
             self._cache_insert(W)
         return W
 
-    def _cached_weight(self, dtype: torch.dtype) -> torch.Tensor | None:
-        """キャッシュ済み重み (ヒット時)。未ヒット時は None (フォワードは分割経路)。"""
+    def _cached_weight(self, dtype: torch.dtype,
+                       dev: torch.device | None = None) -> torch.Tensor | None:
+        """キャッシュ済み重み (ヒット時)。未ヒット時は None (フォワードは分割経路)。
+
+        [v16] dev指定時はキャッシュのデバイスも一致判定に使う
+        (オフロードモジュールのキャッシュは計算デバイス上に置かれる)。
+        """
+        want_dev = (dev if dev is not None
+                    else (torch.device("cpu") if self._qstore is not None
+                          else self._offload_qweight().device))
         if self._wcache is not None and self._wcache.dtype == dtype \
-                and self._wcache.device == self.qweight.device:
+                and self._wcache.device == want_dev:
             PackedInt4Linear._CLOCK += 1
             self._last_use = PackedInt4Linear._CLOCK
             self._hits += 1
             return self._wcache
         return None
 
+    def _bias_on(self, x: torch.Tensor) -> torch.Tensor | None:
+        """[v162] bias を入力と同じデバイス/dtype に揃えて返す (無ければ None)。
+
+        ``.to(dtype)`` はデバイスを動かさないため、層移動 (tqa_to_device)
+        のタイミングによって bias が入力と別デバイスにいる場合、
+        F.linear(x, W, b) が cuda:0 × cpu のデバイス不一致になる。
+        forward経路では必ずこのヘルパを通す。
+        """
+        b = self.bias
+        if b is None:
+            return None
+        if b.device != x.device or b.dtype != x.dtype:
+            return b.to(x.device, x.dtype)
+        return b
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # [v16] オフロードモジュール (SSD層、または重みが入力と別デバイス):
+        # 行チャンクを計算デバイスへ流しながら分割行列積する。
+        # ただし脱量子化キャッシュにヒット/載せられるなら単一行列積。
+        xdev = x.device
+        if self._is_offloaded(x):
+            W = self._cached_weight(x.dtype, dev=xdev)
+            if W is not None:
+                b = self._bias_on(x)
+                return F.linear(x, W, b)
+            state = PackedInt4Linear._WSTATE
+            nbytes = self.out_features * (self.in_features + self.pad) \
+                * _dtype_size(x.dtype)
+            if state["budget"] > 0 and nbytes <= state["budget"]:
+                self._demand = getattr(self, "_demand", 0) + 1
+                try:
+                    W = self.dequantized_weight(x.dtype, use_cache=True,
+                                                device=xdev)
+                    return F.linear(x, W, self._bias_on(x))
+                except Exception as e:  # noqa: BLE001
+                    from .offload import is_cuda_oom
+                    if not is_cuda_oom(e):
+                        raise
+                    from .offload import cuda_empty_cache
+                    cuda_empty_cache()
+                    PackedInt4Linear.shrink_weight_cache(0.5)
+            self._misses += 1
+            self._demand = getattr(self, "_demand", 0) + 1
+            return self._forward_offload(x)
         # 1) キャッシュヒット: 単一行列積 (bf16実行と同一カーネル)
         W = self._cached_weight(x.dtype)
         if W is not None:
-            b = self.bias.to(x.dtype) if self.bias is not None else None
+            b = self._bias_on(x)
             return F.linear(x, W, b)
         # 2) ミス + 予算あり: 完全展開してキャッシュ登録 (次回からヒット)
         state = PackedInt4Linear._WSTATE
@@ -475,12 +657,54 @@ class PackedInt4Linear(nn.Module):
         if state["budget"] > 0 and nbytes <= state["budget"]:
             self._demand = getattr(self, "_demand", 0) + 1
             W = self.dequantized_weight(x.dtype, use_cache=True)
-            b = self.bias.to(x.dtype) if self.bias is not None else None
-            return F.linear(x, W, b)
+            return F.linear(x, W, self._bias_on(x))
         # 3) ミス + 予算なし/超大型: 分割ニブル行列積 (重み全体を展開しない)
         self._misses += 1
         self._demand = getattr(self, "_demand", 0) + 1
         return self._forward_split(x)
+
+    def _forward_offload(self, x: torch.Tensor) -> torch.Tensor:
+        """[v16] オフロード分割ニブル行列積。
+
+        ``_forward_split`` と同一の数理 (偶奇列入力×半分行列2回の行列積)
+        だが、重みの行チャンクを「ホーム層 (DRAM/SSD) から計算デバイスへ」
+        その場で転送する。計算デバイス側の使用量はチャンク1つ分
+        (GPUでは約8MB・CPUでは約2MB) で一定になる。
+        復号は計算デバイス上で行うため (packed→bf16 の4倍増をGPU側で
+        行う)、ホスト→デバイス間の転送量はpackedのまま (0.55B/要素)。
+        """
+        dev = x.device
+        out_f = self.out_features
+        x0 = x[..., 0::2].contiguous()
+        x1 = x[..., 1::2].contiguous()
+        n_odd = x1.shape[-1]
+        y = x.new_empty(*x.shape[:-1], out_f)
+        in_half = max(1, (self.in_features + self.pad) // 2)
+        chunk_target = (8 * 1024 * 1024) if dev.type == "cuda" else (2 * 1024 * 1024)
+        rows = max(1, chunk_target // max(1, in_half * 2))
+        ng = self._ngroups()
+        for r0 in range(0, out_f, rows):
+            r1 = min(out_f, r0 + rows)
+            n = self._packed_rows_on(r0, r1, dev)
+            sc = self._scale_rows_on(r0, r1, dev).to(x.dtype)
+            lo = (n & 0x0F).to(x.dtype).sub_(8)
+            hi = (n >> 4).to(x.dtype).sub_(8)
+            m = r1 - r0
+            if ng > 1:
+                lo.view(m, ng, -1).mul_(sc.reshape(m, ng, 1))
+                hi.view(m, ng, -1).mul_(sc.reshape(m, ng, 1))
+            else:
+                lo.mul_(sc.reshape(m, 1))
+                hi.mul_(sc.reshape(m, 1))
+            if hi.shape[1] > n_odd:
+                hi = hi[:, :n_odd]   # 奇数in_featuresのダミー列を除去
+            y[..., r0:r1] = F.linear(x0, lo, None)
+            y[..., r0:r1].add_(F.linear(x1, hi, None))
+        if self.bias is not None:
+            b = self._bias_on(x)
+            if b is not None:
+                y = y + b
+        return y
 
     def _forward_split(self, x: torch.Tensor) -> torch.Tensor:
         """[v7] 分割ニブル行列積: xの偶数列・奇数列を別々に掛けて足す。
@@ -524,17 +748,31 @@ class PackedInt4Linear(nn.Module):
             y[..., r0:r1] = F.linear(x0, lo, None)
             y[..., r0:r1].add_(F.linear(x1, hi, None))
         if self.bias is not None:
-            y = y + self.bias.to(x.dtype)
+            y = y + self._bias_on(x)
         return y
 
     def verify_split_equivalence(self, dtype: torch.dtype = torch.bfloat16) -> float:
-        """[v7] 分割経路と完全展開経路の出力差 (相対値) を實測する (E2E検証用)。"""
-        scale = float(self.scale.float().abs().mean().item()) or 1e-6
-        x = (torch.randn(8, self.in_features, dtype=torch.float32) * scale).to(dtype)
+        """[v7] 分割経路と完全展開経路の出力差 (相対値) を實測する (E2E検証用)。
+
+        [v16] オフロード (SSD層) モジュールに対しても動作する
+        (ストアから全行を読んで比較する)。
+        """
+        scale_t = (self._sstore.read_all() if self._sstore is not None
+                   else self.scale)
+        scale = float(scale_t.float().abs().mean().item()) or 1e-6
+        # [v162] 入力は重みと同じデバイスに作る (GPU配置モジュールに対して
+        # CPU入力を作ると device不一致になるため)
+        xdev = (self._qstore.read_all().device if self._qstore is not None
+                else self._offload_qweight().device)
+        x = (torch.randn(8, self.in_features, dtype=torch.float32,
+                         device=xdev) * scale).to(dtype)
         with torch.no_grad():
             y_full = F.linear(x, self.dequantized_weight(dtype, use_cache=False))
             self._drop_cache()
-            y_split = self._forward_split(x)
+            if self._is_offloaded(x):
+                y_split = self._forward_offload(x)
+            else:
+                y_split = self._forward_split(x)
         denom = y_full.abs().mean().item() + 1e-9
         return float((y_full - y_split).abs().max().item() / denom)
 
@@ -543,7 +781,11 @@ class PackedInt4Linear(nn.Module):
                 f"bias={self.bias is not None}, qint4_group={self.group_size}")
 
     def memory_bytes(self) -> int:
-        return self.qweight.numel() + self.scale.numel() * 4
+        qb = (self._qstore.nbytes if self._qstore is not None
+              else self._offload_qweight().numel())
+        sb = (self._sstore.nbytes if self._sstore is not None
+              else self.scale.numel() * 4)
+        return qb + sb
 
 
 # ---------------------------------------------------------------- 構築ヘルパ
@@ -697,6 +939,114 @@ class PackedInt4FusedExperts(nn.Module):
         self.gu_group, self.gu_pad = gu_g, gu_pad
         self.dn_packed, self.dn_scale = dn_p.to(dev), dn_s.to(dev)
         self.dn_group, self.dn_pad = dn_g, dn_pad
+        self._gu_store = None
+        self._dn_store = None
+        self._init_slice_state()
+
+    @classmethod
+    def from_packed(cls, gu_packed, gu_scale, gu_group, gu_pad, gu_out, gu_in,
+                    dn_packed, dn_scale, dn_group, dn_pad, dn_out, dn_in,
+                    num_experts, act_fn, device=None):
+        """[v13] パック済みバッファから直接構築する (bf16実体を経由しない)。
+
+        巨大MoEのストリーミング読み込みで、融合3Dテンソル (gate_up_proj /
+        down_proj) をシャードから読みながら即座にINT4パックするために使う。
+        __init__ と異なり bf16 の [E, out, in] 実体を一切作らないため、
+        ピークメモリはパック済みバッファ分だけになる。
+        """
+        obj = cls.__new__(cls)
+        nn.Module.__init__(obj)
+        dev = device or gu_packed.device
+        obj.num_experts = int(num_experts)
+        obj.act_fn = act_fn
+        obj.gu_out, obj.gu_in = int(gu_out), int(gu_in)
+        obj.dn_out, obj.dn_in = int(dn_out), int(dn_in)
+        obj.gu_packed, obj.gu_scale = gu_packed.to(dev), gu_scale.to(dev)
+        obj.gu_group, obj.gu_pad = int(gu_group), int(gu_pad)
+        obj.dn_packed, obj.dn_scale = dn_packed.to(dev), dn_scale.to(dev)
+        obj.dn_group, obj.dn_pad = int(dn_group), int(dn_pad)
+        obj._gu_store = None
+        obj._dn_store = None
+        obj._init_slice_state()
+        return obj
+
+    # ------------------------------------------------------------ [v16] 階層移動
+
+    def tqa_to_device(self, device: str) -> bool:
+        """[v16] パック済み重みを計算デバイスへ (Tier 1→0)。OOM時 False。"""
+        if self._gu_store is not None or self._dn_store is not None:
+            return False
+        try:
+            self.gu_packed = self.gu_packed.to(device)
+            self.gu_scale = self.gu_scale.to(device)
+            self.dn_packed = self.dn_packed.to(device)
+            self.dn_scale = self.dn_scale.to(device)
+            self._drop_cache()
+            return True
+        except Exception as e:  # noqa: BLE001
+            from .offload import is_cuda_oom
+            if is_cuda_oom(e):
+                from .offload import cuda_empty_cache
+                cuda_empty_cache()
+                return False
+            raise
+
+    def tqa_to_cpu(self) -> None:
+        """[v16] パック済み重みをCPU RAMへ (Tier 0→1 / 2→1)。"""
+        if self._gu_store is not None:
+            self.gu_packed = self._gu_store.read_all().clone()
+            self._gu_store = None
+        elif str(self.gu_packed.device) != "cpu":
+            self.gu_packed = self.gu_packed.cpu()
+        if str(self.gu_scale.device) != "cpu":
+            self.gu_scale = self.gu_scale.cpu()
+        if self._dn_store is not None:
+            self.dn_packed = self._dn_store.read_all().clone()
+            self._dn_store = None
+        elif str(self.dn_packed.device) != "cpu":
+            self.dn_packed = self.dn_packed.cpu()
+        if str(self.dn_scale.device) != "cpu":
+            self.dn_scale = self.dn_scale.cpu()
+        self._drop_cache()
+
+    def tqa_to_disk(self, store) -> None:
+        """[v16] パック済み重みをSSD層へ (Tier →2)。scale はCPU RAMに残す。"""
+        if self._gu_store is None:
+            self._gu_store = store.write_tensor(self.gu_packed.cpu())
+            self.gu_packed = None
+        if self._dn_store is None:
+            self._dn_store = store.write_tensor(self.dn_packed.cpu())
+            self.dn_packed = None
+        if str(self.gu_scale.device) != "cpu":
+            self.gu_scale = self.gu_scale.cpu()
+        if str(self.dn_scale.device) != "cpu":
+            self.dn_scale = self.dn_scale.cpu()
+        self._drop_cache()
+        import gc as _gc
+        _gc.collect()
+
+    def tqa_home(self) -> str:
+        if self._gu_store is not None or self._dn_store is not None:
+            return "disk"
+        if str(self.gu_packed.device).startswith("cuda"):
+            return "gpu"
+        return "cpu"
+
+    def _gu_rows_on(self, r0: int, r1: int, dev: torch.device) -> torch.Tensor:
+        if self._gu_store is not None:
+            t = self._gu_store.read_rows(r0, r1)
+            return t.to(dev) if t.device != dev else t
+        t = self.gu_packed[r0:r1]
+        return t.to(dev) if t.device != dev else t
+
+    def _dn_rows_on(self, r0: int, r1: int, dev: torch.device) -> torch.Tensor:
+        if self._dn_store is not None:
+            t = self._dn_store.read_rows(r0, r1)
+            return t.to(dev) if t.device != dev else t
+        t = self.dn_packed[r0:r1]
+        return t.to(dev) if t.device != dev else t
+
+    def _init_slice_state(self) -> None:
         # 専門家スライスのLRUキャッシュ (PackedInt4Linear._WSTATEと予算を共有)
         self._slice_cache: dict[tuple[str, int], torch.Tensor] = {}
         self._slice_bytes = 0
@@ -736,35 +1086,48 @@ class PackedInt4FusedExperts(nn.Module):
         state["used"] += nbytes
         state["mods"].append(self._self_ref)
 
-    def _slice(self, which: str, e: int, dtype: torch.dtype | None = None) -> torch.Tensor:
+    def _slice(self, which: str, e: int, dtype: torch.dtype | None = None,
+               dev: torch.device | None = None) -> torch.Tensor:
         key = (which, e)
         w = self._slice_cache.get(key)
-        if w is not None:
+        if w is not None and (dev is None or w.device == dev):
             PackedInt4Linear._CLOCK += 1
             self._last_use = PackedInt4Linear._CLOCK
             return w
         if which == "gu":
-            out_f, packed, scale, g, pad, in_f = (
-                self.gu_out, self.gu_packed, self.gu_scale,
-                self.gu_group, self.gu_pad, self.gu_in)
-            rows = packed[e * out_f:(e + 1) * out_f]
-            sc = scale[e * out_f:(e + 1) * out_f]
+            out_f, g, pad, in_f = (self.gu_out, self.gu_group, self.gu_pad,
+                                   self.gu_in)
+            r0, r1 = e * out_f, (e + 1) * out_f
+            rows = self._gu_rows_on(r0, r1, dev) if dev is not None \
+                else (self._gu_store.read_rows(r0, r1) if self._gu_store is not None
+                      else self.gu_packed[r0:r1])
+            sc = self.gu_scale[r0:r1]
         else:
-            out_f, packed, scale, g, pad, in_f = (
-                self.dn_out, self.dn_packed, self.dn_scale,
-                self.dn_group, self.dn_pad, self.dn_in)
-            rows = packed[e * out_f:(e + 1) * out_f]
-            sc = scale[e * out_f:(e + 1) * out_f]
+            out_f, g, pad, in_f = (self.dn_out, self.dn_group, self.dn_pad,
+                                   self.dn_in)
+            r0, r1 = e * out_f, (e + 1) * out_f
+            rows = self._dn_rows_on(r0, r1, dev) if dev is not None \
+                else (self._dn_store.read_rows(r0, r1) if self._dn_store is not None
+                      else self.dn_packed[r0:r1])
+            sc = self.dn_scale[r0:r1]
+        if dev is not None and sc.device != dev:
+            sc = sc.to(dev)
         dt = dtype or self.gu_scale.dtype
         w = dequant_int4(rows.contiguous(), sc, g, out_f, in_f, dt, pad)
+        if w is not None and dev is not None and w.device != dev:
+            w = w.to(dev)
         self._cache_put(key, w)
         return w
 
     # ------------------------------------------------------------ forward
 
     def memory_bytes(self) -> int:
-        return (self.gu_packed.numel() + self.gu_scale.numel() * 4
-                + self.dn_packed.numel() + self.dn_scale.numel() * 4)
+        gu_b = (self._gu_store.nbytes if self._gu_store is not None
+                else self.gu_packed.numel())
+        dn_b = (self._dn_store.nbytes if self._dn_store is not None
+                else self.dn_packed.numel())
+        return (gu_b + self.gu_scale.numel() * 4
+                + dn_b + self.dn_scale.numel() * 4)
 
     def dequant_bytes(self) -> int:
         """全専門家をbf16化した場合のバイト数。"""
@@ -775,7 +1138,13 @@ class PackedInt4FusedExperts(nn.Module):
                 top_k_weights: torch.Tensor) -> torch.Tensor:
         final_hidden_states = torch.zeros_like(hidden_states)
         with torch.no_grad():
-            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts)
+            # [v13] 参照実装 (Qwen3_5MoeExperts 等) は routerのパッド値として
+            # 「E (＝専門家なし)」を含む one_hot(E+1) を作る。旧来の one_hot(E) は
+            # このパッド値でIndexErrorになっていた。E+1 で作ってから E を
+            # スキップすれば、パッドを持たないモデル (Qwen4Exp等) では結果が
+            # 完全に一致する (末尾のクラスは全要素0)。
+            expert_mask = torch.nn.functional.one_hot(
+                top_k_index, num_classes=self.num_experts + 1)
             expert_mask = expert_mask.permute(2, 1, 0)
             expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
         for expert_idx in expert_hit:
@@ -785,8 +1154,9 @@ class PackedInt4FusedExperts(nn.Module):
             top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
             current_state = hidden_states[token_idx]
             dt = current_state.dtype
-            wgu = self._slice("gu", expert_idx, dt)
-            wdn = self._slice("dn", expert_idx, dt)
+            # [v16] オフロード時は専門家スライスを計算デバイス上で復号する
+            wgu = self._slice("gu", expert_idx, dt, dev=hidden_states.device)
+            wdn = self._slice("dn", expert_idx, dt, dev=hidden_states.device)
             gate, up = torch.nn.functional.linear(current_state, wgu).chunk(2, dim=-1)
             current_hidden_states = self.act_fn(gate) * up
             current_hidden_states = torch.nn.functional.linear(current_hidden_states, wdn)
@@ -827,7 +1197,11 @@ def swap_fused_experts_with_int4(model: nn.Module, keep_ids: set[int],
 
 
 def int4_coverage_bytes(model: nn.Module) -> dict[str, float]:
-    """モデル重みのうちINT4化されたバイト数と総バイト数を集計する。"""
+    """モデル重みのうちINT4化されたバイト数と総バイト数を集計する。
+
+    [v16] SSD層に退避したモジュール (gu_packed/dn_packedがNone) にも
+    対応する (形状はストアのメタ情報から復元する)。
+    """
     total = 0.0
     quant = 0.0
     for _path, mod in model.named_modules():
@@ -835,8 +1209,12 @@ def int4_coverage_bytes(model: nn.Module) -> dict[str, float]:
             total += mod.out_features * mod.in_features * 2      # bf16換算
             quant += mod.memory_bytes()
         elif isinstance(mod, PackedInt4FusedExperts):
-            total += (mod.gu_out * mod.gu_packed.shape[1] * 2 * mod.num_experts
-                      + mod.down_out * mod.dn_packed.shape[1] * 2 * mod.num_experts)
+            gu_p = (mod._gu_store.shape[1] if mod._gu_store is not None
+                    else mod.gu_packed.shape[1])
+            dn_p = (mod._dn_store.shape[1] if mod._dn_store is not None
+                    else mod.dn_packed.shape[1])
+            total += (mod.gu_out * gu_p * 2 * mod.num_experts
+                      + mod.dn_out * dn_p * 2 * mod.num_experts)
             quant += mod.memory_bytes()
     for _name, p in model.named_parameters():
         if p.is_meta:

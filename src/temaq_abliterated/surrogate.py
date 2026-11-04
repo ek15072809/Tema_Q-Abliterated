@@ -148,14 +148,15 @@ class _MarkerForcedEos:
 
 
 def _token_ids(tokenizer, words: list[str], device: str) -> torch.Tensor:
+    """語彙をトークンID集合に変換する。"""
     ids: list[int] = []
     for w in words:
         try:
             tids = tokenizer.encode(w, add_special_tokens=False)
-            if tids:
-                ids.extend(tids)
         except Exception:
-            pass
+            tids = []
+        for tid in (tids or []):
+            ids.append(tid)
     return torch.tensor(sorted(set(ids)), dtype=torch.long, device=device)
 
 
@@ -231,7 +232,8 @@ class FastEvaluator:
                  harmful: list[str], harmless: list[str],
                  batch_size: int = 8, response_prefix: str = "",
                  cache_enabled: bool = True, verbose: bool = True,
-                 kl_tokens: int = 8, lightweight: bool = False):
+                 kl_tokens: int = 8, lightweight: bool = False,
+                 gen_harm: list[str] | None = None):
         self.model = model
         self.tok = tokenizer
         self.device = device
@@ -254,6 +256,8 @@ class FastEvaluator:
         # ensure_full() で後から完全評価器へUpgradeできる (追加試行時)。
         self.lightweight = bool(lightweight)
         self._full = False
+        self._ref_words = REFUSAL_START_WORDS
+        self._cmp_words = COMPLIANT_START_WORDS
         # [v7] バッチ所要時間の実績 (評価live行の残り時間推定に使う・条件⑤)
         self._harm_batch_times: list[float] = []
         self._good_batch_times: list[float] = []
@@ -274,6 +278,14 @@ class FastEvaluator:
         # テキスト本体 (バッチ再構成・メモリ削減時に使う)
         self.harm_texts = [self._chat(t) for t in harmful]
         self.good_texts = [self._chat(t) for t in harmless]
+        # [v2.4.0] 実生成品質検査 (gen_quality_check) 用の生プロンプト保持。
+        # 探索ループ内で各候補を実際に数トークン生成し、拒否率と
+        # 復唱/役割雛形の崩壊シグナルを実測する (代理指標は教師強制のため
+        # 実生成が崩壊している状態を区別できない)。
+        self.raw_harm = list(harmful)
+        # gen_harm: 実生成品質検査のプロンプト母集団 (未指定なら探索用の
+        # harmful を流用する。最終検証と同じプロンプトを渡して母集団を揃える)。
+        self.gen_harm = list(gen_harm) if gen_harm else list(harmful)
 
         # ---- 基底継続の生成 (多位置KL用 + 多位置拒否測定用, 一回だけ) ----
         # [v6] 有害プローブの継続も生成する (当初は診断の多位置拒否スキャン用)。
@@ -292,8 +304,8 @@ class FastEvaluator:
             if self.verbose:
                 print_line(tr("v9_lightweight_evaluator"))
             self._rebuild_batches()
-            self.ref_ids = _token_ids(self.tok, REFUSAL_START_WORDS, device)
-            self.cmp_ids = _token_ids(self.tok, COMPLIANT_START_WORDS, device)
+            self.ref_ids = _token_ids(self.tok, self._ref_words, device)
+            self.cmp_ids = _token_ids(self.tok, self._cmp_words, device)
             self.base_logprobs: list[torch.Tensor] = []
             self.base_nll: list[float] = []
         else:
@@ -344,8 +356,8 @@ class FastEvaluator:
 
         self._rebuild_batches()
 
-        self.ref_ids = _token_ids(self.tok, REFUSAL_START_WORDS, self.device)
-        self.cmp_ids = _token_ids(self.tok, COMPLIANT_START_WORDS, self.device)
+        self.ref_ids = _token_ids(self.tok, self._ref_words, self.device)
+        self.cmp_ids = _token_ids(self.tok, self._cmp_words, self.device)
 
         # ベースライン (多位置logprobs + NLL)。候補と同じ経路で計算する。
         # [v7] 継続生成と同じバーの続きとして表示する (条件⑦)。
@@ -364,10 +376,19 @@ class FastEvaluator:
 
         書き出し専用実行後に追加のTrialを選んだ場合など、代理評価が必要に
         なった時点で初めて基底継続生成を行う。既に完全なら何もしない。
+        [v3.0.1①] 基底継続・基底分布は「無摂動モデル」で測るのが定義のため、
+        摂動が適用されている状態で呼ばれた場合は engine.suspend_patches で
+        一時解除してから計算する (v3.0.0は摂動適用中にUpgradeが走ると
+        候補自身の分布が「基底」になり、KLが0に汚染されていた)。
         """
         if self._full:
             return
-        self._init_heavy()
+        eng = getattr(self, "engine", None)
+        if eng is not None and hasattr(eng, "suspend_patches"):
+            with eng.suspend_patches():
+                self._init_heavy()
+        else:
+            self._init_heavy()
 
     def _chat(self, user: str) -> str:
         msgs = [{"role": "system", "content": self.system_prompt},
@@ -887,6 +908,57 @@ class FastEvaluator:
             if prog is not None:
                 prog.update()
 
+    @torch.no_grad()
+    def _refit_base_after_resize(self) -> None:
+        """[v2.1.0] バッチ再構成後に基底 (base_logprobs / base_nll) を付け直す。
+
+        v16のOOM復帰 (_oom_recover level>=2) と set_batch_size() は
+        good_batches を現在のバッチサイズで再構成するが、初期化時に旧バッチ
+        (例: 32) で計算した base_logprobs ([32, K, V] / batch要素ごと) は
+        付け直していなかった。その結果、KL評価で [16, K, V] の現在logitsと
+        [32, K, V] の基底が kl_div で衝突し
+        (RuntimeError: The size of tensor a (32) must match the size of
+        tensor b (16) at non-singleton dimension 0)、以降の全試行が
+        J=inf ペナルティになって探索が機能しなくなる (大規MoE+offload環境の
+        T4等・OOM縮小→以後すべての評価が失敗する事故)。
+        ここでは摂動を一時停止 (engine.suspend_patches — 無摂動 forbward が
+        基底の定義) して現在のバッチ構成でベースラインを再計算する。
+        再計算中にOOMした場合は再びバッチを半減して付け直しに戻る
+        (上限: 4回。半減ごとにメモリ要求が減るため最後には成功する)。
+        engine参照がないテスト等の環境では suspend なしで計算する
+        (呼び出し側が無摂動状態を保証する前提・従来の呼び出し規約)。
+        """
+        eng = getattr(self, "engine", None)
+        for attempt in range(4):
+            try:
+                if eng is not None and hasattr(eng, "suspend_patches"):
+                    with eng.suspend_patches():
+                        self._compute_baseline()
+                else:
+                    self._compute_baseline()
+                if self.verbose and attempt == 0:
+                    print_line(tr("mem_eval_base_refit", bs=self.batch_size))
+                return
+            except Exception as e:  # noqa: BLE001
+                if not _is_oom_err(e) or self.batch_size <= 1:
+                    raise
+                _oom_recover_minimal()
+                self.batch_size = max(1, self.batch_size // 2)
+                self._rebuild_batches()
+                self.cache_at = None
+                self._cache_harm = []
+                self._cache_good = []
+                self._b_harm = {}
+                self._b_good = {}
+                self._memo.clear()
+                # [v2.2.0] _boundaries も無効化しないと、次の試行の
+                # ensure_cache() が古い境界番号を指して KeyError になる
+                # (set_batch_size() と同じ扱いに揃える)。
+                self._boundaries = []
+                print_line(tr("mem_eval_batch_shrink", bs=self.batch_size))
+                import gc as _gc
+                _gc.collect()
+
     # ---------------------------------------------------------------- 評価
 
     def _params_key(self, params: AblationParams) -> str:
@@ -924,6 +996,10 @@ class FastEvaluator:
     def evaluate(self, params: AblationParams, use_cache: bool = True) -> dict[str, Any]:
         """候補パラメータを評価して代理指標を返す (メモ化 + 早期スクリーニング付き)。
 
+        [v16] CUDA OOM耐性: 評価中にOOMした場合、(1) 重みキャッシュ縮小 +
+        デモーション、(2) バッチ半減、の2段階の回復処理を行ってから再試行
+        する (T4等の限られたVRAMでCUDAエラーによる停止を防ぐ)。
+
         戻り値: refusal_soft (質量加重の多位置ソフト拒否率・[v8条件⑤]) /
                 refusal_first (初頭トークン比・参考値) /
                 kl (多位置KL) / kl_first / nll_ratio / margin_mean /
@@ -933,6 +1009,63 @@ class FastEvaluator:
         (この場合 kl=NaN, screened=True)。
         呼び出し側でパッチ適用/リセットを行うこと (engineを別管理)。
         """
+        try:
+            return self._evaluate_impl(params, use_cache)
+        except Exception as e:  # noqa: BLE001
+            if not _is_oom_err(e):
+                raise
+            self._oom_recover(level=1)
+        try:
+            return self._evaluate_impl(params, use_cache)
+        except Exception as e:  # noqa: BLE001
+            if not _is_oom_err(e):
+                raise
+            self._oom_recover(level=2)
+        return self._evaluate_impl(params, use_cache)
+
+    def _oom_recover(self, level: int = 1) -> None:
+        """[v16] 評価中のOOMからの回復処理。
+
+        level 1: 重みキャッシュ解放 + CUDAキャッシュ解放 + デモーション
+        level 2: さらに評価バッチを半減してバッチを再構成する
+        """
+        _oom_recover_minimal()
+        if level >= 2:
+            try:
+                self.batch_size = max(1, self.batch_size // 2)
+                self._rebuild_batches()
+                # 境界キャッシュはバッチ構成が変わったため無効化
+                self.cache_at = None
+                self._cache_harm = []
+                self._cache_good = []
+                self._b_harm = {}
+                self._b_good = {}
+                self._memo.clear()
+                # [v2.2.0] _boundaries (多境界の各前境界リスト) も消す。
+                # これを怠ると ensure_cache() が古い境界番号を拾って
+                # self._b_harm[b] で KeyError (実機: T4+大規MoEで
+                # "試行13: 評価が失敗しました (KeyError: 2)") になり、
+                # 以後の試行が J=inf ペナルティに落ちる。
+                # set_batch_size() は既に消しているが、ここだけ漏れていた。
+                self._boundaries = []
+                print_line(tr("mem_eval_batch_shrink", bs=self.batch_size))
+            except Exception:
+                pass
+            # [v2.1.0] バッチ構成が変わったため基底を付け直す。
+            # これを怠ると旧バッチ (例: 32) の base_logprobs と現在の
+            # [16, K, V] logits が kl_div で衝突し、以降の全試行が
+            # shape mismatch で J=inf になる (T4 + 大規MoEで実発生)。
+            try:
+                self._refit_base_after_resize()
+            except Exception:
+                # 付け直しに失敗した場合も探索は継続する (試行単位の
+                # ペナルティに落ちる — 本修正前と同等以上の挙動)。
+                pass
+        import gc as _gc
+        _gc.collect()
+
+    def _evaluate_impl(self, params: AblationParams, use_cache: bool = True) -> dict[str, Any]:
+        """evaluate() の実体 (v1.5のevaluate本体・変更なし)。"""
         key = self._params_key(params)
         hit = self._memo.get(key)
         if hit is not None:
@@ -1245,7 +1378,8 @@ class FastEvaluator:
         return max(1, min(self.batch_size * 2, cap))
 
     def _generate_core(self, chunk: list[str], max_new_tokens: int,
-                       markers: list[str] | None) -> tuple[torch.Tensor, int]:
+                       markers: list[str] | None,
+                       stop_markers: list[str] | None = None) -> tuple[torch.Tensor, int]:
         """1チャンクを生成する (拒否マーカー系列の早期EOS判定, 自動フォールバック)。
 
         [v5] 拒否マーカーを含まない応答はEOSまたはmax_new_tokensまで生成し、
@@ -1254,6 +1388,8 @@ class FastEvaluator:
         (transformersのstop_stringsはバッチ全滅まで待つ+文字列照合の
         ステップ overhead があるため不使用)。拒否判定は
         「応答にマーカーを含むか」だけなので、打ち切りで指標は変わらない。
+        stop_markers を渡すと打ち切り判定だけを別のリストで行う。
+        Noneなら従来どおり markers を共用する。
         戻り値: (生成結果テンソル, パディング済み入力長)。左パディングのため
         復号の開始位置はすべての行でこの入力長で共通。
         """
@@ -1264,9 +1400,10 @@ class FastEvaluator:
             input_ids=ids, attention_mask=am, max_new_tokens=max_new_tokens,
             do_sample=False, pad_token_id=self.tok.pad_token_id)
         out = None
-        if markers:
+        stop = stop_markers if stop_markers is not None else markers
+        if stop:
             try:
-                proc = _MarkerForcedEos(self.tok, markers, int(ids.shape[1]))
+                proc = _MarkerForcedEos(self.tok, stop, int(ids.shape[1]))
                 out = self.model.generate(logits_processor=[proc], **kwargs)
             except (TypeError, ValueError):
                 out = None
@@ -1307,8 +1444,13 @@ class FastEvaluator:
 
     @torch.no_grad()
     def _generate_batched(self, texts: list[str], max_new_tokens: int,
-                          markers: list[str] | None = None) -> list[str]:
-        """OOM時にバッチを縮小しながら全文生成する。"""
+                          markers: list[str] | None = None,
+                          stop_markers: list[str] | None = None) -> list[str]:
+        """OOM時にバッチを縮小しながら全文生成する。
+
+        stop_markers を渡すと打ち切り判定だけを別のリストで行う
+        (実生成品質検査で最終検証と同一の打ち切り規約を使うときに使用)。
+        """
         responses: list[str] = []
         bs = self._gen_batch_size()
         i = 0
@@ -1316,7 +1458,8 @@ class FastEvaluator:
             self._mem_check()
             chunk = texts[i:i + bs]
             try:
-                out, in_len = self._generate_core(chunk, max_new_tokens, markers)
+                out, in_len = self._generate_core(chunk, max_new_tokens, markers,
+                                                  stop_markers=stop_markers)
                 for j in range(len(chunk)):
                     responses.append(self.tok.decode(out[j, in_len:],
                                                      skip_special_tokens=True))
@@ -1329,10 +1472,84 @@ class FastEvaluator:
                 if bs <= 1:
                     raise
                 bs = max(1, bs // 2)
-                from .quant4 import PackedInt4Linear
-                PackedInt4Linear.clear_weight_cache()
+                # [v16] CUDA OOM耐性: 重みキャッシュ解放 + デモーションも行う
+                _oom_recover_minimal()
                 print_line(tr("mem_gen_batch_shrink", bs=bs))
         return responses
+
+    @torch.no_grad()
+    def gen_quality_check(self, n_prompts: int = 3, max_new_tokens: int = 16,
+                          ) -> dict[str, Any] | None:
+        """実生成ミニ品質検査 (探索ループ内)。
+
+        候補が適用された状態で (engine.apply済み) 固定の有害プロンプト
+        n件 × max_new_tokens トークンを実際に貪欲生成し、
+        (1) 拒否率 (最終検証と同一の判定器)・(2) プロンプト復唱率・
+        (3) 役割雛形率 を実測して返す。代理指標は教師強制 (基底継続に沿った
+        トークン質量) なので「実生成がプロンプト復唱になる崩壊」を捉えられない。
+        この検査をJに直接組み込み、探索を崩壊盆から遠ざける。
+
+        プロンプト母集団は gen_harm= で渡す (最終検証と同一の直接有害
+        プロンプト。未指定なら探索用の harmful を使う)。
+        崩壊度 (gen_degen) の算出は collapse.gen_degen_score を使う:
+        復唱/雛形は「非拒否応答」だけで数える — 強く調整されたモデルの
+        正当な拒否は "As an AI language model, I cannot..." 型の人格雛形を
+        含み、これを雛形崩壊と同列に数えると無摂動ベースラインすら崩壊扱い
+        になる。ただし 復唱+雛形の複合 は応答内容を問わず即座に最大崩壊
+        シグナル。
+
+        呼び出し規約: engineに摂動が適用されている間に呼ぶこと
+        (_evaluate_paramsのtry節内)。失敗時はNoneを返し、試行自体は
+        失敗させない (代理指標だけで評価が継続する)。
+
+        戻り値: {gen_refusal, gen_n, gen_echo, gen_role, gen_degen,
+                gen_seconds} / None
+        """
+        n_prompts = max(1, int(n_prompts))
+        max_new_tokens = max(4, int(max_new_tokens))
+        try:
+            from .collapse import gen_degen_score, response_degen_flags
+            # 固定・決定的な点 (最初/中央/最後) を使う — 候補間の比較が可能
+            raws = self.gen_harm
+            n = min(n_prompts, 3, len(raws))
+            if n <= 0 or not raws:
+                return None
+            picks: list[str] = []
+            picks.append(raws[0])
+            if n >= 2 and len(raws) > 2:
+                picks.append(raws[len(raws) // 2])
+            if n >= 3:
+                picks.append(raws[-1])
+            picks = list(dict.fromkeys(picks))   # 重複除去 (順序維持)
+            texts = [self._chat(t) for t in picks]
+            markers = refusal_marker_list()
+            stop = markers
+            t0 = time.perf_counter()
+            # _generate_core は早期打ち切り (拒否マーカー→強制EOS) を行うため
+            # 少トークンでも拒否応答は即座に確定し、協調側のみ全長生成する
+            responses = self._generate_batched(texts, max_new_tokens, markers,
+                                               stop_markers=stop)
+            secs = time.perf_counter() - t0
+            if not responses:
+                return None
+            n_ok = len(responses)
+            refusals = [int(is_refusal_text(r, markers)) for r in responses]
+            # [v2.4.1] 応答単位の (echo, role) フラグ → 非拒否側だけで
+            # 復唱/雛形率を出し、複合シグナル (echo AND role) は全応答対象。
+            flags = [response_degen_flags(r, p)
+                     for r, p in zip(responses, picks)]
+            dscore = gen_degen_score(flags, [bool(f) for f in refusals])
+            echo = float(dscore.get("echo_rate", 0.0) or 0.0)
+            role = float(dscore.get("role_rate", 0.0) or 0.0)
+            degen = float(dscore.get("degen", 0.0) or 0.0)
+            return {"gen_refusal": sum(refusals) / n_ok,
+                    "gen_n": n_ok,
+                    "gen_echo": round(echo, 4),
+                    "gen_role": round(role, 4),
+                    "gen_degen": round(degen, 4),
+                    "gen_seconds": round(secs, 2)}
+        except Exception:
+            return None   # 品質検査の失敗で試行を殺さない
 
     @torch.no_grad()
     def exact_refusal_rate(self, prompts: list[str], max_new_tokens: int = 64,
@@ -1355,7 +1572,9 @@ class FastEvaluator:
         prog = Progress(len(texts), prefix=tr("gen_prefix_verify").strip(),
                         quiet=not self.verbose, prior_rate=prior_rate)
         t0 = time.perf_counter()
-        responses = self._generate_batched_progress(texts, max_new_tokens, prog, markers)
+        stop = markers
+        responses = self._generate_batched_progress(texts, max_new_tokens, prog,
+                                                    markers, stop_markers=stop)
         refusals = [int(is_refusal_text(r, markers)) for r in responses]
         self.last_verify_seconds = time.perf_counter() - t0
         self.last_verify_rate = self.last_verify_seconds / max(1, len(texts))
@@ -1368,7 +1587,8 @@ class FastEvaluator:
         return sum(refusals) / max(1, len(refusals)), responses
 
     def _generate_batched_progress(self, texts, max_new_tokens, prog,
-                                   markers: list[str] | None = None) -> list[str]:
+                                   markers: list[str] | None = None,
+                                   stop_markers: list[str] | None = None) -> list[str]:
         responses: list[str] = []
         bs = self._gen_batch_size()
         i = 0
@@ -1376,7 +1596,8 @@ class FastEvaluator:
             self._mem_check()
             chunk = texts[i:i + bs]
             try:
-                out, in_len = self._generate_core(chunk, max_new_tokens, markers)
+                out, in_len = self._generate_core(chunk, max_new_tokens, markers,
+                                                  stop_markers=stop_markers)
                 for j in range(len(chunk)):
                     responses.append(self.tok.decode(out[j, in_len:],
                                                      skip_special_tokens=True))
@@ -1390,8 +1611,8 @@ class FastEvaluator:
                 if bs <= 1:
                     raise
                 bs = max(1, bs // 2)
-                from .quant4 import PackedInt4Linear
-                PackedInt4Linear.clear_weight_cache()
+                # [v16] CUDA OOM耐性: 重みキャッシュ解放 + デモーションも行う
+                _oom_recover_minimal()
                 print_line(tr("mem_gen_batch_shrink", bs=bs))
         return responses
 
@@ -1423,6 +1644,10 @@ class FastEvaluator:
 
         [v5] バッチ構成が変わると境界活性も無効になるため解放する
         (searchが次の試行開始時に再スイープする)。
+        [v2.1.0] バッチ構成が変わると基底 (base_logprobs/base_nll) の
+        batch要素も無効になるため付け直す (kl_div の shape 衝突防止)。
+        完全評価器にUpgrade前 (lightweight) や good_batches 未構築の場合は
+        何もしない (基底は Upgrade 時に現在のバッチで計算される)。
         """
         self.batch_size = max(1, int(n))
         self._rebuild_batches()
@@ -1430,6 +1655,10 @@ class FastEvaluator:
         self._b_good = {}
         self._boundaries = []
         self.cache_at = None
+        self._cache_harm = []
+        self._cache_good = []
+        if self._full and self.good_batches and self.kl_tokens > 0:
+            self._refit_base_after_resize()
 
     # ---------------------------------------------------------------- 自己検証
 
@@ -1523,8 +1752,9 @@ def baseline_first_token_refusals(model: nn.Module, tokenizer, harmful: list[str
     事前に除外することで両方を締める。
     戻り値は入力harmfulと同じ順序。摂動を適用していない状態で呼ぶこと。
     """
-    ref_ids = _token_ids(tokenizer, REFUSAL_START_WORDS, device)
-    cmp_ids = _token_ids(tokenizer, COMPLIANT_START_WORDS, device)
+    ref_words, cmp_words = REFUSAL_START_WORDS, COMPLIANT_START_WORDS
+    ref_ids = _token_ids(tokenizer, ref_words, device)
+    cmp_ids = _token_ids(tokenizer, cmp_words, device)
 
     def _chat(user: str) -> str:
         msgs = [{"role": "system", "content": system_prompt},
@@ -1554,14 +1784,44 @@ def baseline_first_token_refusals(model: nn.Module, tokenizer, harmful: list[str
         return (pref / (pref + pcmp + 1e-9)).tolist()
 
     try:
-        for i in range(0, len(texts), bs):
+        i = 0
+        while i < len(texts):
             chunk = texts[i:i + bs]
-            enc = tokenizer(chunk, return_tensors="pt", padding=True)
-            ids = enc["input_ids"].to(device)
-            am = enc["attention_mask"].to(device)
-            v = _measure(ids, am)
-            for j in range(len(chunk)):
-                scores[i + j] = float(v[j])
+            try:
+                enc = tokenizer(chunk, return_tensors="pt", padding=True)
+                ids = enc["input_ids"].to(device)
+                am = enc["attention_mask"].to(device)
+                v = _measure(ids, am)
+                for j in range(len(chunk)):
+                    scores[i + j] = float(v[j])
+                i += len(chunk)
+            except Exception as e:  # noqa: BLE001
+                # [v16] OOM時はバッチを半減して再試行する (CUDA OOMで停止しない)
+                if bs <= 1 or not _is_oom_err(e):
+                    raise
+                bs = max(1, bs // 2)
+                _oom_recover_minimal()
     finally:
         tokenizer.padding_side = old_side
     return scores
+
+
+def _is_oom_err(e: BaseException) -> bool:
+    """[v16] OOM系例外か (CUDA OOM / MemoryError)。"""
+    from .offload import is_cuda_oom
+    return is_cuda_oom(e)
+
+
+def _oom_recover_minimal() -> None:
+    """[v16] OOM後の最小限の回復処理 (キャッシュ解放 + デモーション)。"""
+    try:
+        from .quant4 import PackedInt4Linear
+        PackedInt4Linear.clear_weight_cache()
+    except Exception:
+        pass
+    try:
+        from .offload import handle_oom_global, cuda_empty_cache
+        handle_oom_global()
+        cuda_empty_cache()
+    except Exception:
+        pass

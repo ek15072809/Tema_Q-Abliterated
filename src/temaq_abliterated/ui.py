@@ -555,12 +555,20 @@ class TrialProgress:
     # ---- 試行完了行 ----
     def trial(self, attempt: int, eval_seconds: float, refusal: float, kl: float, J: float,
               best_J: float, best_attempt: int, cached: bool = False,
-              screened: bool = False, refusal_first: float | None = None) -> None:
+              screened: bool = False, refusal_first: float | None = None,
+              gen_refusal: float | None = None,
+              gen_degen: float | None = None) -> None:
         """1試行の統計行を出力する (v7: 各欄を固定幅で整列・条件⑥)。
 
         [v9①] 初頭トークン比 (first) を並記する — 質量加重多位置比には
         文法床 (~0.3-0.4) があり、床付近の値だけでは実際の拒否率の
         判別ができないため (床のない first が実態をよく追跡する)。
+        [v2.4.0] 実生成拒否率 (gen) を並記する — 代理指標は教師強制のため
+        実生成がプロンプト復唱などに崩壊している状態を区別できず、
+        gen欄で候補の実際の挙動を常時観測できるようにする。
+        [v2.4.1] 崩壊度が閾値0.5以上の試行は gen値の後に「!」を付ける
+        (実拒否率が0でも復唱/雛形崩壊を持つ候補を行上で見分けられる
+        ようにする)。
         """
         if not self.enabled:
             return
@@ -595,6 +603,10 @@ class TrialProgress:
                  f"refusal {refusal:.3f}"
                  + (f" first {refusal_first:.3f}"
                     if refusal_first is not None and refusal_first == refusal_first else "")
+                 + (f" gen {gen_refusal:.3f}"
+                    + ("!" if (gen_degen is not None and gen_degen == gen_degen
+                               and gen_degen >= 0.5) else "")
+                    if gen_refusal is not None and gen_refusal == gen_refusal else "")
                  + "  "
                  + (f"KL {kl:.4f}" if kl == kl else "KL -")
                  + (f"  J {J:.4f}" if J == J and J < float("inf") else "  J -")]

@@ -39,6 +39,22 @@ def build_parser() -> argparse.ArgumentParser:
                         "int4 additionally enables streaming load for models that do not fit in bulk)")
     p.add_argument("--dequant-cache-gb", type=float, default=-1.0,
                    help="INT4 weight cache budget in GB (negative = auto, safe value from free memory)")
+    p.add_argument("--offload", default="auto", choices=["auto", "off", "dram", "ssd"],
+                   help="[v1.6.0] Tiered weight offload so the run never stops on CUDA OOM "
+                        "(e.g. small VRAM + limited DRAM, no swap). Weights are placed "
+                        "across VRAM -> DRAM -> SSD tiers and streamed per row-block during "
+                        "forward. auto = enable when the model does not fit in VRAM (GPU) or "
+                        "RAM (CPU); dram = force DRAM tier only; ssd = force DRAM+SSD tiers; "
+                        "off = disable (v1.5 behavior)")
+    p.add_argument("--offload-vram-gb", type=float, default=-1.0,
+                   help="Manual VRAM budget for weight placement in GB (negative = auto: "
+                        "free VRAM * 0.85 minus activation/logit reserve)")
+    p.add_argument("--offload-dram-gb", type=float, default=-1.0,
+                   help="Manual DRAM budget for weight placement in GB (negative = auto: "
+                        "free RAM * 0.60)")
+    p.add_argument("--offload-scratch", default=None,
+                   help="Scratch directory for the SSD tier (default: <cache>/offload). "
+                        "Put it on a fast local disk if the default is on a network volume)")
     p.add_argument("--language", default="en", choices=["en", "jp"],
                    help="Output message language (English by default; jp = Japanese)")
     p.add_argument("--time-budget-min", type=float, default=0.0,
@@ -60,20 +76,68 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Disable harmful-probe hardening: by default, probes the baseline "
                         "model does not refuse to are dropped from direction computation "
                         "and search evaluation. Use this flag to keep all probes")
+    p.add_argument("--guard", action="store_true",
+                   help="Guard-strong model mode: multi-direction weight "
+                        "redirection. For models whose refusal is spread "
+                        "across multiple internal directions (a known "
+                        "countermeasure against single-direction abliteration), "
+                        "the rank-1 directional operation is replaced by an "
+                        "arbitrary-rank weight update fitted per module from "
+                        "captured activations (harmful outputs are redirected "
+                        "toward their nearest harmless outputs with optional "
+                        "over-correction). Evaluation (surrogate metric, KL, "
+                        "search, floor calibration, verification) stays on the "
+                        "same fast pipeline as normal mode. Checkpoints and "
+                        "caches are stored per mode")
+    p.add_argument("--guard-steer", type=float, default=0.5,
+                   help="[guard] Over-correction strength of the redirection "
+                        "targets: 0 = pull harmful outputs exactly onto their "
+                        "nearest harmless outputs; higher values extrapolate "
+                        "the target beyond the harmless cluster (default 0.5)")
+    p.add_argument("--guard-neighbors", type=int, default=4,
+                   help="[guard] Number of nearest harmless outputs averaged "
+                        "into each redirection target (k of the k-NN)")
+    p.add_argument("--guard-rank", type=int, default=32,
+                   help="[guard] Rank cap of the fitted per-module update (the "
+                        "actual rank is data-driven up to this cap; also the "
+                        "LoRA rank of guard-mode adapter exports)")
     p.add_argument("--kl-tokens", type=int, default=8,
                    help="Teacher-forced tokens for multi-position KL (0 = legacy first-token only)")
     p.add_argument("--verify", default="auto", choices=["auto", "full", "none"],
                    help="Final verification by full generation (auto = verify top candidates)")
-    p.add_argument("--verify-probes", type=int, default=0,
-                   help="Number of harmful probes for verification (0 = auto, 100 prompts)")
+    p.add_argument("--verify-probes", type=int, default=-1,
+                   help="Number of harmful probes for final verification "
+                        "(-1 = auto: 100 prompts (default); 0 = DISABLE final "
+                        "verification entirely; >0 = use that many prompts)")
     p.add_argument("--verify-topk", type=int, default=5,
-                   help="Number of top candidates to verify by full generation (more = accurate but slower)")
+                   help="Number of top candidates to verify by full generation "
+                        "(more = accurate but slower; 0 = DISABLE final "
+                        "verification entirely)")
+    p.add_argument("--refine-trials", type=int, default=-1,
+                   help="Extra refinement trials after the main search "
+                        "(-1 = auto: ~trials/4 up to 25 in --guard mode, 0 = off). "
+                        "Half-step pattern search from the best-J and lowest-refusal "
+                        "starting points, for strongly-tuned models whose surrogate "
+                        "metric saturates at its floor")
+    p.add_argument("--gen-check", type=int, nargs="?", const=3, default=-1,
+                   help="In-search generative quality check (-1 = auto: "
+                        "3 probes in --guard mode, 0 = off, 1-3 = probe count; "
+                        "--gen-check alone is accepted as 3). After each "
+                        "trial's surrogate evaluation, N fixed harmful prompts are actually "
+                        "generated greedily and the REAL refusal rate plus prompt-echo / "
+                        "role-template corruption signals are measured and folded into J. "
+                        "Without this, teacher-forced surrogate metrics cannot see that the "
+                        "perturbed model regenerates the prompt (echoes) or emits chat role "
+                        "templates, and the search minimizes into that collapsed basin")
+    p.add_argument("--gen-tokens", type=int, default=16,
+                   help="Tokens generated per in-search quality check prompt "
+                        "(default 16). Echo/role-template corruption appears within the "
+                        "first few generated tokens, so small budgets are sufficient")
     p.add_argument("--verify-gate", type=float, default=0.4,
-                   help="Skip full-generation verification for candidates whose first-token "
-                        "surrogate refusal exceeds this value (they cannot reach the target "
-                        "anyway). The mass-weighted surrogate has a grammatical floor of "
-                        "~0.3-0.4 on fully uncensored models, so the gate uses the "
-                        "floorless first-token ratio")
+                   help="Skip full-generation verification for candidates whose surrogate "
+                        "refusal is this far above the measured floor (first-token or "
+                        "mass-weighted; the floor is estimated from the seed grid). When "
+                        "no floor is known, an absolute first-token gate is used")
     p.add_argument("--max-new-tokens", type=int, default=64, help="Generated tokens for verification")
     p.add_argument("--norm-preserve", default="on", choices=["on", "off"], help="Enable row-norm-preserving orthogonalization")
     p.add_argument("--components", default="both", choices=["both", "attn", "mlp"], help="Components to explore")
@@ -83,9 +147,35 @@ def build_parser() -> argparse.ArgumentParser:
                         "falls back to auto in non-interactive environments)")
     p.add_argument("--params-from", default=None,
                    help="Path or URL of an external model card (README.md) to load Abliteration parameters from")
-    p.add_argument("--params-mode", default="focus", choices=["apply", "focus"],
-                   help="apply = use loaded parameters as-is without searching / "
-                        "focus = narrow the search around the loaded parameters")
+    p.add_argument("--params-mode", default="focus", choices=["apply", "focus", "direct"],
+                   help="What to do with the parameters loaded by --params-from: "
+                        "focus = narrow the search around them (default) / "
+                        "apply = use them as-is without searching (model is loaded, "
+                        "refusal directions are computed or read from cache) / "
+                        "direct = apply them WITHOUT loading the model and WITHOUT "
+                        "searching (requires refusal directions cached by a previous "
+                        "run; exports immediately from the cached directions and the "
+                        "card parameters)")
+    p.add_argument("--export-format", default="model", choices=["model", "lora", "both"],
+                   help="Export format: model = full uncensored model (default) / "
+                        "lora = PEFT-compatible LoRA adapter only / "
+                        "both = write both the full model and the adapter")
+    p.add_argument("--lora-only", action="store_true",
+                   help="[v1.6.0] Shorthand for --export-format lora: write ONLY the "
+                        "uncensoring LoRA adapter (adapter_config.json + "
+                        "adapter_model.safetensors, typically a few MB) instead of the "
+                        "full model. Merge it onto the base model with peft to reproduce "
+                        "the abliteration. Recommended on low-memory environments "
+                        "where writing the full model is slow")
+    p.add_argument("--lora-rank", type=int, default=32,
+                   help="LoRA rank for --export-format lora/both. With the default "
+                        "row-norm-preserving ablation the adapter approximates the "
+                        "weight update by truncated SVD at this rank; with "
+                        "--norm-preserve off the adapter is the exact rank-1 update")
+    p.add_argument("--prompt-test", action="store_true",
+                   help="After export, interactively type prompts and check the "
+                        "generated outputs of the uncensored model by eye "
+                        "(empty line or Ctrl+C to quit)")
     p.add_argument("--resume", action="store_true", help="Resume an interrupted run from the checkpoint (auto-resume is also the default)")
     p.add_argument("--restart", action="store_true", help="Discard the existing checkpoint and start over")
     p.add_argument("--no-export", action="store_true", help="Do not export the model")
@@ -115,6 +205,10 @@ class Settings:
     device: str = "auto"
     eval_dtype: str = "auto"
     dequant_cache_gb: float = -1.0
+    offload: str = "auto"             # [v16] auto / off / dram / ssd
+    offload_vram_gb: float = -1.0     # [v16] 手動VRAM予算 (負値=自動)
+    offload_dram_gb: float = -1.0     # [v16] 手動DRAM予算 (負値=自動)
+    offload_scratch: str | None = None  # [v16] SSD層スクラッチディレクトリ
     language: str = "en"
     time_budget_min: float = 0.0
     trials: int = 0
@@ -125,15 +219,22 @@ class Settings:
     harmless_file: str | None = None
     n_probe: int = 0
     probe_hardening: bool = True
+    guard: bool = False
+    guard_steer: float = 0.5
+    guard_neighbors: int = 4
+    guard_rank: int = 32
     kl_tokens: int = 8
     verify: str = "auto"
-    verify_probes: int = 0
+    verify_probes: int = -1
     max_new_tokens: int = 64
     norm_preserve: bool = True
     components: str = "both"
     select: str = "interactive"
     params_from: str | None = None
     params_mode: str = "focus"
+    export_format: str = "model"
+    lora_rank: int = 32
+    prompt_test: bool = False
     resume: bool = False
     restart: bool = False
     no_export: bool = False
@@ -156,6 +257,9 @@ class Settings:
     auto_trials_cpu: int = 120
     checkpoint_every: int = 1
     verify_topk: int = 5
+    refine_trials: int = -1   # リファインフェーズ追加試行 (-1=auto / 0=off)
+    gen_check: int = -1       # 実生成品質検査 (-1=auto: guardで3 / 通常0 / 0=off / 1-3=件数)
+    gen_tokens: int = 16      # 品質検査の生成トークン数
 
     @property
     def cache_root(self) -> Path:
@@ -201,7 +305,13 @@ def _merge_toml(settings: Settings, toml_path: str, ns_defaults: dict) -> None:
         if hasattr(settings, key) and value is not None:
             cur = getattr(settings, key)
             at_default = (key in ns_defaults and cur == ns_defaults[key])
-            if at_default or cur in (None, "", 0, False) or key in ("system_prompt",):
+            # [v2.2.0] verify_probes / verify_topk は 0 に意味がある
+            # (0 = 最終検証スキップ)。従来の「空相当 (=0) ならTOML値を採用」
+            # のフォールバックが CLI で明示した 0 を上書きしてしまうため
+            # 対象外にする (TOMLへの反映は既定値と一致する場合のみ)。
+            ref_empty = (key not in ("verify_probes", "verify_topk"))
+            if at_default or (ref_empty and cur in (None, "", 0, False)) \
+                    or key in ("system_prompt",):
                 if key == "trials" and value == 0:
                     continue
                 setattr(settings, key, value)
@@ -236,6 +346,10 @@ def load_settings(argv: list[str] | None = None) -> tuple[Settings, argparse.Nam
     s.device = ns.device
     s.eval_dtype = ns.eval_dtype
     s.dequant_cache_gb = ns.dequant_cache_gb
+    s.offload = ns.offload
+    s.offload_vram_gb = ns.offload_vram_gb
+    s.offload_dram_gb = ns.offload_dram_gb
+    s.offload_scratch = ns.offload_scratch
     s.language = ns.language
     s.time_budget_min = ns.time_budget_min
     s.trials = ns.trials
@@ -246,10 +360,16 @@ def load_settings(argv: list[str] | None = None) -> tuple[Settings, argparse.Nam
     s.harmless_file = ns.harmless_file
     s.n_probe = ns.n_probe
     s.probe_hardening = not ns.no_probe_hardening
+    s.guard = bool(getattr(ns, "guard", False))
+    s.guard_steer = float(getattr(ns, "guard_steer", 0.5))
+    s.guard_neighbors = max(1, int(getattr(ns, "guard_neighbors", 4)))
+    s.guard_rank = max(1, int(getattr(ns, "guard_rank", 32)))
     s.kl_tokens = ns.kl_tokens
     s.verify = ns.verify
     s.verify_probes = ns.verify_probes
-    if ns.verify_topk:
+    # [v2.2.0] 0 (検証スキップ) も尊重する (v2.1.0までは `if ns.verify_topk:`
+    # が 0 を truthy 判定から除外し、既定値 5 のまま無視されていた)
+    if ns.verify_topk is not None:
         s.verify_topk = ns.verify_topk
     s.max_new_tokens = ns.max_new_tokens
     s.norm_preserve = (ns.norm_preserve == "on")
@@ -257,6 +377,13 @@ def load_settings(argv: list[str] | None = None) -> tuple[Settings, argparse.Nam
     s.select = ns.select
     s.params_from = ns.params_from
     s.params_mode = ns.params_mode
+    s.export_format = ns.export_format
+    s.lora_rank = ns.lora_rank
+    # [v16] --lora-only は --export-format lora の簡易指定 (エイリアス)。
+    # CLIフラグはTOMLより優先するため、マージ後に適用する。
+    if getattr(ns, "lora_only", False):
+        s.export_format = "lora"
+    s.prompt_test = ns.prompt_test
     s.resume = ns.resume
     s.restart = ns.restart
     s.no_export = ns.no_export
@@ -266,6 +393,9 @@ def load_settings(argv: list[str] | None = None) -> tuple[Settings, argparse.Nam
     s.cache_dir = ns.cache_dir
     s.dry_run = ns.dry_run
     s.quiet = ns.quiet
+    s.refine_trials = int(getattr(ns, "refine_trials", -1))
+    s.gen_check = int(getattr(ns, "gen_check", -1))
+    s.gen_tokens = int(getattr(ns, "gen_tokens", 16))
     s.verify_dataset = ns.verify_dataset
     s.verify_gate = ns.verify_gate
     s.hf_repo = ns.hf_repo

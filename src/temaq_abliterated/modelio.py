@@ -280,8 +280,45 @@ def _base_dtype_for(dt: str) -> torch.dtype:
     return getattr(torch, dt)
 
 
+def _cuda_smoke_forward(model, ids, device) -> tuple[Any, bool]:
+    """[v2.3.0] スモークフォワード (cuDNNエンジン不整合の自動検出つき)。
+
+    一部のGPU世代 (compute capability < 8 等) や空きVRAMの少ない環境では、
+    cuDNNが該当カーネルの起動を拒み
+    "GET was unable to find an engine to execute this computation"
+    でフォワードが落ちる (bf16/fp16のconvなど。dtypeに依存せず再現する)。
+    この場合 torch.backends.cudnn.enabled=False にして (PyTorchの参照実装に
+    降りる) 再試行し、成功したらその設定をプロセス全体で維持する (探索中の
+    全forwardが同じ条件で動く。再試行しないと読み込み直後の.forwardで
+    必ず落ち、dtypeフォールバックでも回復しない)。
+
+    戻り値: (出力テンソル, cudnn無効化で成功したか)。
+    """
+    try:
+        with torch.no_grad():
+            out = model(**ids, use_cache=False)
+        return out, False
+    except RuntimeError as e:
+        msg = str(e)
+        if ("GET was unable" not in msg) and ("engine to execute" not in msg):
+            raise
+        torch.backends.cudnn.enabled = False
+        try:
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        with torch.no_grad():
+            out = model(**ids, use_cache=False)
+        return out, True
+
+
 def load_model(model_dir: Path, env: EnvReport, eval_dtype: str, device: str) -> nn.Module:
-    """モデルを読み込む。dtypeは候補順にフォールバックし、動作確認してから確定する。"""
+    """モデルを読み込む。dtypeは候補順にフォールバックし、動作確認してから確定する。
+
+    [v16] オフロード実行時は cli から device="cpu" を渡してCPUへ一括読み
+    させ、配置 (OffloadManager.place) を後で行う。
+    """
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from .envcheck import suppress_library_noise
@@ -290,7 +327,15 @@ def load_model(model_dir: Path, env: EnvReport, eval_dtype: str, device: str) ->
     candidates: list[str] = []
     if eval_dtype == "auto":
         if device.startswith("cuda"):
-            candidates = ["bfloat16", "float16", "float32"]
+            # [v2.3.0] compute capability < 8 のGPU (T4等) ではbf16カーネルの
+            # サポートが粗く (conv等はcuDNNが拒否)、fp16が実質1st choiceに
+            # なる。cc8+は従来どおりbf16優先。
+            cap = (torch.cuda.get_device_capability()[0]
+                   if torch.cuda.is_available() else 0)
+            if cap < 8:
+                candidates = ["float16", "bfloat16", "float32"]
+            else:
+                candidates = ["bfloat16", "float16", "float32"]
         else:
             candidates = ["bfloat16", "float32"]
     else:
@@ -331,9 +376,14 @@ def load_model(model_dir: Path, env: EnvReport, eval_dtype: str, device: str) ->
             model.eval()
             # 動作確認 (NaNなどが出るdtypeを弾く)
             tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
+            if device.startswith("cuda"):
+                # [v2.3.0] 断片化したVRAMを先に返す (スモークforwardでの
+                # cuDNN workspace割当失敗 = "GET was unable..." 防止)
+                torch.cuda.empty_cache()
             ids = tok("Hi", return_tensors="pt").to(device)
-            with torch.no_grad():
-                out = model(**ids, use_cache=False)
+            out, cudnn_off = _cuda_smoke_forward(model, ids, device)
+            if cudnn_off:
+                print(tr("cudnn_off_notice"))
             if torch.isnan(out.logits.float()).any():
                 raise RuntimeError(tr("model_nan_logits"))
             install_lm_head_contiguity_guard(model)
@@ -351,7 +401,18 @@ def load_model(model_dir: Path, env: EnvReport, eval_dtype: str, device: str) ->
 
 
 def model_param_count(model: nn.Module) -> int:
-    return sum(p.numel() for p in model.parameters())
+    """モデルのパラメータ総数 (オフロード分も含む)。
+
+    [v16] OffloadLinear / OffloadEmbedding は重みを nn.Parameter として
+    登録しないため model.parameters() に現れない。tqa_param_count フック
+    で加算する。
+    """
+    n = sum(p.numel() for p in model.parameters())
+    for _path, m in model.named_modules():
+        fn = getattr(m, "tqa_param_count", None)
+        if callable(fn):
+            n += int(fn())
+    return n
 
 
 def _model_class_for(model_dir: Path):
@@ -417,7 +478,12 @@ def build_int4_eval_model(model: nn.Module, registry=None, device: str | None = 
 
 
 def fused_target_bytes(model: nn.Module, registry, components: str = "both") -> float:
-    """摂動対象としてbf16のまま残る融合専門家重みのバイト数。"""
+    """摂動対象としてbf16のまま残る融合専門家重みのバイト数。
+
+    [v13] メタ骨組み (ストリーミング読み込み直後) でも機能する。
+    metaテンソルは形状情報を持つため、numel×element_sizeで
+    bf16換算のバイト数が求まる。
+    """
     total = 0
     if registry is None:
         return 0.0
@@ -455,9 +521,57 @@ def _int4_coverage_report(model: nn.Module, registry, components: str = "both") 
         pass
 
 
+def _avail_gb_for(device: str) -> float:
+    """[v13] 表示用: 現在の空きメモリ (GPU時は空きVRAM)。"""
+    try:
+        from .memguard import ram_available_gb, vram_free_gb
+        if device.startswith("cuda"):
+            vfree, _ = vram_free_gb(device)
+            return vfree
+        return ram_available_gb()
+    except Exception:
+        return 0.0
+
+
+def _fused_keep_infeasible(model_dir: Path, device: str, fused_gb: float,
+                           weights_budget_gb: float | None = None) -> bool:
+    """[v13] 融合専門家ターゲットをbf16のまま保持するのが現実的か。
+
+    保持した場合の必要メモリ ≒ (融合専門家以外をINT4化) + (融合専門家bf16)
+    + マージン。ロード判断に使う予算 (CPU: 空きRAM×0.90 / GPU: 空きVRAM×0.82)
+    を超えるなら、その実行はメモリ不足で完了しない。計測不能 (0) の場合は
+    False を返し既存挙動を維持する。
+
+    [v16] weights_budget_gb (オフロード実行の重み予算) が渡された場合、
+    「重み予算の60%まで」で判定する (残り40%はINT4・対象Linear・埋め込みに
+    必要なため。オフロードでは融合専門家はストリーミングできない)。
+    """
+    try:
+        from .memguard import model_disk_gb, ram_available_gb, vram_free_gb
+        disk = model_disk_gb(model_dir)
+        est_keep = (max(0.0, disk - fused_gb)) * 0.30 + fused_gb + 0.95
+        if weights_budget_gb is not None and device.startswith("cuda"):
+            return est_keep > weights_budget_gb * 0.60
+        if device.startswith("cuda"):
+            vfree, _ = vram_free_gb(device)
+            if vfree <= 0:
+                return False
+            return est_keep > vfree * 0.82
+        avail = ram_available_gb()
+        if avail <= 0:
+            return False
+        return est_keep > avail * 0.90
+    except Exception:
+        return False
+
+
 def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                         quant: str = "int4", components: str = "both",
-                        group_size: int = 128, dtype: str = "bfloat16"
+                        group_size: int = 128, dtype: str = "bfloat16",
+                        load_device: str | None = None,
+                        verify: bool = True,
+                        weights_budget_gb: float | None = None,
+                        offload_mgr=None,
                         ) -> tuple[nn.Module, Any, dict[str, Any]]:
     """メタデバイスで骨組みだけ構築し、テンソル単位でストリーミング読み込みする。
 
@@ -471,6 +585,29 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     さらに脱量子化キャッシュの必要量も2倍になり、LRUスラッシングで
     毎forwardの再復号が発生していた)。
 
+    [v16] オフロード実行 (Tiered offload):
+      - load_device: テンソルを一時的に置くデバイス。オフロード実行では
+        "cpu" を渡し、ロード後に OffloadManager.place が 3層
+        (VRAM/DRAM/SSD) へ配置する。GPU直接ロードはCUDA OOMの危険が
+        あるため行わない。
+      - verify=False でロード後のスモークテスト (model.to(device) を
+        含む) を省略できる (配置後にcliが計算デバイスでスモークテストする)。
+      - weights_budget_gb: 融合専門家のbf16保持可否判定に使う重み予算
+        (オフロード実行時)。Noneなら従来の空きVRAM基準。
+
+    [v161] 即時配置 (Incremental tier placement):
+      - offload_mgr を渡すと、読み込みと同時に3層配置が行われる。
+        v1.6.0は「モデル全体をRAMへ積んでから place() で一括配置」
+        だったため、DRAM 12GB・スワップなし (Colab T4) の環境では
+        大規模MoE (ディスク67GB / INT4化後も約21GB) の読み込み途中に
+        RAMが尽きて停止していた。v1.6.1では:
+          * INT4モジュール: 構築直後に offload_mgr.place_int4_now()
+            で VRAM予算 → DRAM予算 → SSD へ配置
+          * その他の重み (摂動対象bf16・埋め込み・norm): 各シャードの
+            読み込み完了ごとに offload_mgr.place_arrived() で配置
+        このためRAMの保持量は高々1シャード分になり、モデル全体を
+        RAMへ保持する期間はなくなる。
+
     戻り値: (model, ComponentRegistry, 情報dict)
     """
     from safetensors import safe_open
@@ -480,10 +617,14 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     from .envcheck import suppress_library_noise
     suppress_library_noise()   # import後にハンドラへノイズフィルタを接続
 
+    tgt_device = load_device or device
     tgt_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16,
                  "float32": torch.float32}.get(dtype, torch.bfloat16)
 
     print(tr("stream_title"))
+    if offload_mgr is not None:
+        # [v161] 読み込みと同時に3層へ配置するモードであることを明示する
+        print(tr("offload_incremental_note"))
     auto_cls, cfg_raw = _model_class_for(model_dir)
     from transformers import AutoConfig
     # [v11] auto_map (リモートコード) を持つモデルはtrust_remote_codeで読む
@@ -517,6 +658,35 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     registry = ComponentRegistry(model)
     keep = _keep_module_ids(model, registry, components=components)
 
+    # [v13] メモリ自動調整: 融合3D専門家 (巨大MoEの大部分) が摂動対象で、
+    # かつbf16のまま保持するとメモリに収まらない見込みの場合は、対象から
+    # 外してINT4化する (attention/共有専門家のみで続行)。メモリが十分な
+    # 場合は何もしない — 既存の both 動作は完全に維持される。
+    n_fused_dropped = 0
+    if quant == "int4" and components in ("both", "mlp"):
+        fused_gb = fused_target_bytes(model, registry, components=components) / (1024 ** 3)
+        if fused_gb > 0.01 and _fused_keep_infeasible(
+                model_dir, device, fused_gb,
+                weights_budget_gb=weights_budget_gb):
+            drop_ids = set()
+            for tms in registry.map.get("mlp_down", {}).values():
+                for tm in tms:
+                    if tm.fused:
+                        drop_ids.add(id(tm.module))
+            keep -= drop_ids
+            mlp_map = registry.map.get("mlp_down", {})
+            for li in list(mlp_map.keys()):
+                kept_tms = [tm for tm in mlp_map[li] if id(tm.module) not in drop_ids]
+                n_fused_dropped += len(mlp_map[li]) - len(kept_tms)
+                if kept_tms:
+                    mlp_map[li] = kept_tms
+                else:
+                    del mlp_map[li]
+            if not mlp_map:
+                registry.map.pop("mlp_down", None)
+            print(tr("stream_fused_auto", gb=fused_gb, avail=_avail_gb_for(device),
+                     n=n_fused_dropped))
+
     # --- 3) シャードを1テンソルずつ読んで割り当て ---
     shard_files = sorted([f for f in os.listdir(model_dir) if f.endswith(".safetensors")])
     if not shard_files:
@@ -525,8 +695,20 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     from .quant4 import _set_tensor
 
     def _assign(key: str, t: torch.Tensor) -> None:
-        """[v7] dtypeを鋳直して割り当てるラッパ (fp32骨組み問題の修正)。"""
-        _set_tensor(model, key, t, device, tgt_dtype)
+        """[v7] dtypeを鋳直して割り当てるラッパ (fp32骨組み問題の修正)。
+        [v16] オフロード時は tgt_device (=cpu) へ置く。"""
+        _set_tensor(model, key, t, tgt_device, tgt_dtype)
+
+    def _place_int4_now(new_mod) -> None:
+        """[v161] INT4モジュールを構築直後に3層 (VRAM→DRAM→SSD) へ配置する。
+
+        RAMに積みっぱなしにせず、変換が済んだ時点で層へ移す。
+        (v1.6.0はモデル全体をRAMへ保持してから配置していたため、
+        Colab T4 (DRAM 12GB・スワップなし) で大規模MoEの読み込みが
+        途中で停止していた)
+        """
+        if offload_mgr is not None and new_mod is not None:
+            offload_mgr.place_int4_now(new_mod)
 
     n_swap = 0
     swapped_bytes = 0
@@ -562,11 +744,38 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
 
     pending: dict[int, dict] = {}
 
+    def _split_experts_complete(stash: dict, E: int) -> bool:
+        """[v13] 分割形式の専門家stashが全専門家分揃ったか (即時flushの判定)。
+
+        _flush_pending_experts の have_down/have_gu と同一基準。
+        """
+        tensors = stash.get("tensors", {})
+        if len(tensors) < E:
+            return False
+        t0 = tensors.get(0, {})
+        dn_name = "down_proj" if "down_proj" in t0 else "w2"
+        for e in range(E):
+            td = tensors.get(e)
+            if not td or dn_name not in td:
+                return False
+            if "gate_up_proj" in td:
+                continue
+            if dn_name == "down_proj":
+                if not ("gate_proj" in td and "up_proj" in td):
+                    return False
+            else:
+                if not ("w1" in td and "w3" in td):
+                    return False
+        return True
+
     def _note_split_expert(key: str, t: torch.Tensor) -> bool:
         """分割形式の専門家テンソル1つを処理する。消費した場合 True。
 
         対象が「融合3D専門家」(num_experts属性を持つコンテナ) ならstashへ貯め、
         古典的な ModuleList per-expert Linear なら False を返して通常経路へ。
+        [v13] 1コンテナ分揃った時点で即座に復元/INT4化する。従来は全
+        シャード読み終わるまでbf16のまま保持し続けたため、巨大MoEで
+        ピークメモリがモデル全体サイズに達していた。
         """
         m = _expert_split_re.match(key)
         if not m:
@@ -579,19 +788,38 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
             return False   # 古典的MoE (ModuleList) → 通常割当て
         e = int(m.group("e"))
         tname = m.group("t")
+        stash = pending.get(id(container))
+        if stash is not None and "container" not in stash:
+            return False   # [v13] 融合形式のpacked stashと衝突 → 生割当てへ
         stash = pending.setdefault(id(container), {
             "container": container, "holder": holder, "name": "experts",
             "tensors": {}, "orig_keys": {}})
         stash["tensors"].setdefault(e, {})[tname] = t
         stash["orig_keys"].setdefault(e, {})[tname] = key
+        E = int(container.num_experts)
+        if _split_experts_complete(stash, E):
+            _flush_pending_experts(only=id(container))
         return True
 
     def _stack_split(tensors: dict, tname: str, e_max: int):
         return torch.stack([tensors[e][tname] for e in range(e_max)])
 
-    def _flush_pending_experts() -> None:
-        """stash済み分割形式専門家を復元 (3D Parameter) またはINT4置換する。"""
+    def _flush_pending_experts(only: int | None = None) -> None:
+        """stash済み分割形式専門家を復元 (3D Parameter) またはINT4置換する。
+
+        [v13] only 指定時はそのコンテナのみ処理する (読み込み中の即時
+        flush用)。融合形式の packed stash はここでは扱わない。
+        [v13] n_swap/swapped_bytes の加算には nonlocal が必要 (v6以来の潜在
+        バグ: 非keepの分割専門家をINT4化する経路が実行されると
+        UnboundLocalError でクラッシュしていた。テストが常にkeep (摂動対象)
+        経路だったため発見されていなかった)。
+        """
+        nonlocal n_swap, swapped_bytes
         for stash in list(pending.values()):
+            if "container" not in stash:
+                continue   # [v13] 融合形式のpacked stash → 末尾の残り処理で対応
+            if only is not None and id(stash["container"]) != only:
+                continue
             container = stash["container"]
             holder = stash["holder"]
             tensors = stash["tensors"]
@@ -624,10 +852,11 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 if quant == "int4" and id(container) not in keep:
                     from .quant4 import PackedInt4FusedExperts
                     new_mod = PackedInt4FusedExperts(gu, dn, container.act_fn,
-                                                     device=device)
+                                                     device=tgt_device)
                     setattr(holder, stash["name"], new_mod)
                     n_swap += 1
                     swapped_bytes += new_mod.memory_bytes()
+                    _place_int4_now(new_mod)
                 else:
                     pdt = None
                     for attr, val in (("down_proj", dn), ("gate_up_proj", gu)):
@@ -636,7 +865,7 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                         pdt = pdt or dt
                         # [v7] meta骨組みはfp32既定のため、評価dtype (通常bf16) を優先
                         setattr(container, attr, torch.nn.Parameter(
-                            val.to(device=device, dtype=(tgt_dtype if pdt == torch.float32 else (dt or tgt_dtype))),
+                            val.to(device=tgt_device, dtype=(tgt_dtype if pdt == torch.float32 else (dt or tgt_dtype))),
                             requires_grad=False))
             except Exception:
                 # 復元失敗: 生テンソルを従来の_set_tensorで割当て
@@ -648,13 +877,52 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                             pass
             pending.pop(id(container), None)
 
-    def _try_fused_experts(key: str, t: torch.Tensor) -> bool:
-        """融合形式の専門家テンソル1つを処理。消費した場合 True。
+    def _pack_3d_shard_slice(fh, key: str, group_size: int = 128):
+        """[v13] 融合3D専門家テンソル [E, out, in] を専門家ブロック単位に
+        チャンク読みしながらINT4パックする (2D Linear経路と同じ低ピーク)。
 
-        gate_up_proj と down_proj が揃った時点でモジュールごと
-        PackedInt4FusedExpertsへ置換する。揃わない/構築失敗の場合は
-        両テンソルを生割当てしてフォールバックする。
+        戻り値: (packed[E*out, P], scale[E*out, ng], g, pad, out_f, in_f, E)
         """
+        from .quant4 import (_pick_group, pack_into_buffers, _PACK_CHUNK_ELEMS)
+        sl = fh.get_slice(key)
+        shape = sl.get_shape()
+        E, out_f, in_f = int(shape[0]), int(shape[1]), int(shape[2])
+        pad = in_f % 2
+        total = in_f + pad
+        g = _pick_group(total, group_size)
+        ng = total // g
+        P = total // 2
+        packed = torch.empty(E * out_f, P, dtype=torch.uint8)
+        scale = torch.empty(E * out_f, ng, dtype=torch.float32)
+        rows_per_chunk = max(1, _PACK_CHUNK_ELEMS // max(1, out_f * in_f))
+        for e0 in range(0, E, rows_per_chunk):
+            e1 = min(E, e0 + rows_per_chunk)
+            t = sl[e0:e1].reshape(-1, in_f)
+            pack_into_buffers(packed, scale, t, e0 * out_f, g)
+            del t
+        return packed, scale, g, pad, out_f, in_f, E
+
+    def _fused_packed_fallback(stash: dict) -> None:
+        """[v13] packed stashからの復元: 脱量子化して生割当てに戻す。"""
+        from .quant4 import dequant_int4
+        for w, (p, s, g, pad) in stash.get("packed", {}).items():
+            try:
+                out_f, in_f = stash["dims"][w]
+                w3d = dequant_int4(p, s, g, out_f, in_f, tgt_dtype, pad)
+                _assign(stash["orig_keys"][w], w3d.reshape(-1, out_f, in_f))
+            except Exception:
+                pass
+
+    def _try_fused_experts_packed(fh, key: str) -> bool:
+        """[v13] 融合3D形式の専門家テンソルをシャードから直接INT4パックする。
+
+        従来は1つ目のテンソル (gate_up_proj: レイヤの専門家重みの半分) を
+        bf16のまま保持して相手の到着を待っていた。この間の保持量は小さくない
+        (Qwen3.5-35B-A3Bでは全レイヤ分で数十GBに達するレイアウトもあり得る)
+        ため、読んだ時点で即座にパックして縮小する。摂動対象 (keep) と
+        INT4以外のロードは従来どおり生割当て (bf16) に戻す。
+        """
+        nonlocal n_swap, swapped_bytes
         parts = key.split(".")
         if quant != "int4" or len(parts) < 3:
             return False
@@ -665,30 +933,42 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         if (holder is None or mod is None
                 or not getattr(mod, "num_experts", None) or id(mod) in keep):
             return False
-        stash = pending.setdefault(id(mod), {"mod": mod, "holder": holder,
-                                             "tensors": {}, "orig_keys": {}})
-        stash["tensors"][parts[-1]] = t
-        stash["orig_keys"][parts[-1]] = key
-        if len(stash["tensors"]) < 2:
-            return True   # 1つ目のテンソル: 保持して2つ目の到着を待つ
+        which = parts[-1]
+        stash = pending.get(id(mod))
+        if stash is not None and stash.get("kind") != "fused_packed":
+            return False   # 他の経路のstashと衝突 → 生割当てに戻す
+        if stash is None:
+            stash = pending.setdefault(id(mod), {
+                "kind": "fused_packed", "mod": mod, "holder": holder,
+                "packed": {}, "dims": {}, "orig_keys": {}})
+        if which in stash["packed"]:
+            return True   # 重複キー: 既にパック済みなので破棄
+        p, s, g, pad, out_f, in_f, _E = _pack_3d_shard_slice(fh, key, group_size)
+        stash["packed"][which] = (p, s, g, pad)
+        stash["dims"][which] = (out_f, in_f)
+        stash["orig_keys"][which] = key
+        if len(stash["packed"]) < 2:
+            return True   # 1つ目: パック済みで保持 (bf16の1/4以下のサイズ)
         try:
             from .quant4 import PackedInt4FusedExperts
-            new_mod = PackedInt4FusedExperts(
-                stash["tensors"]["gate_up_proj"], stash["tensors"]["down_proj"],
-                mod.act_fn, device=device)
+            gp, gs, gg, gpad = stash["packed"]["gate_up_proj"]
+            dp, ds, dg, dpad = stash["packed"]["down_proj"]
+            gu_out, gu_in = stash["dims"]["gate_up_proj"]
+            dn_out, dn_in = stash["dims"]["down_proj"]
+            new_mod = PackedInt4FusedExperts.from_packed(
+                gp, gs, gg, gpad, gu_out, gu_in,
+                dp, ds, dg, dpad, dn_out, dn_in,
+                mod.num_experts, mod.act_fn, device=tgt_device)
             setattr(holder, parts[-2], new_mod)
             n_swap += 1
             swapped_bytes += new_mod.memory_bytes()
+            _place_int4_now(new_mod)
             pending.pop(id(mod), None)
             return True
         except Exception:
-            # 構築失敗: 両テンソルを生割当て (meta残しを防ぐ)
+            # 構築失敗: 脱量子化して生割当て (meta残しを防ぐ)
             pending.pop(id(mod), None)
-            for orig_key, tv in stash["tensors"].items():
-                try:
-                    _assign(orig_key, tv)
-                except Exception:
-                    pass
+            _fused_packed_fallback(stash)
             return False
 
     def _int4_from_shard_slice(fh, key: str, mod: nn.Linear, group_size: int = 128,
@@ -724,7 +1004,7 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         # ``hidden_states.to(module.weight.dtype)`` で鋳直す先もtgt_dtypeで
         # ある必要がある (チェックポイントのdtypeを使うとdtype混在で衝突する)。
         return PackedInt4Linear.from_packed(packed, scale, g, pad, in_f,
-                                            out_features=out_f, device=device,
+                                            out_features=out_f, device=tgt_device,
                                             weight_dtype=tgt_dtype)
 
     def _drop_file_cache(fname: str) -> None:
@@ -743,6 +1023,9 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 os.close(fd)
         except (AttributeError, OSError):
             pass
+
+    # [v13] シャード毎のgc/ヒープ返却で使う (Linux以外ではno-op)
+    from .memguard import malloc_trim
 
     for sf in shard_files:
         with safe_open(str(model_dir / sf), framework="pt") as fh:
@@ -763,8 +1046,17 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                             n_swap += 1
                             swapped_bytes += new_mod.memory_bytes()
                             swapped = True
+                            _place_int4_now(new_mod)
                         except Exception:
                             pass  # 変換失敗時は通常割当てへ
+                if not swapped and quant == "int4" and leaf in ("gate_up_proj", "down_proj"):
+                    # [v13] 融合3D専門家: bf16実体を作る前にシャードから直接
+                    # INT4パックする (bf16の保持待ち合わせを廃止)
+                    try:
+                        if _try_fused_experts_packed(fh, key):
+                            swapped = True
+                    except Exception:
+                        pass  # 失敗時は通常割当てへ
                 if not swapped:
                     t = fh.get_tensor(key)
                     m_shard = _shard_re.match(key)
@@ -773,10 +1065,9 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                         shard_groups.setdefault(base_key, {})[int(m_shard.group("idx"))] = t
                         swapped = True
                 if not swapped and quant == "int4":
-                    # 分割形式の専門家テンソル (摂動対象でもstashして3D復元)
+                    # 分割形式の専門家テンソル (摂動対象でもstashして3D復元。
+                    #   [v13] 1コンテナ分揃った時点で即時flush)
                     if _note_split_expert(key, t):
-                        swapped = True
-                    elif leaf in ("gate_up_proj", "down_proj") and _try_fused_experts(key, t):
                         swapped = True
                 elif not swapped and not (leaf == "weight" and quant == "int4"):
                     # int4以外でも分割形式専門家は3D復元が必要
@@ -789,12 +1080,25 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                         pass
                     del t
         _drop_file_cache(sf)
+        # [v13] シャード毎のガベージコレクション: 巨大モデルの長い読み込みで
+        # 処理済みシャードの一時メモリがアロケータに残るのを防ぎ、ピークを抑える
+        gc.collect()
+        malloc_trim()
         print(tr("stream_shard", f=sf, n=n_swap))
+        if offload_mgr is not None:
+            # [v161] シャード読み込み完了ごとに、到着済み重みを即時配置する
+            # (RAMの保持量は高々1シャード分に抑えられる。モデル全体を
+            # RAMへ保持する期間はない)
+            offload_mgr.place_arrived(model, registry)
+            _st = offload_mgr.stats
+            print(tr("stream_place_progress",
+                     v=_st.vram_weights_gb, d=_st.dram_weights_gb,
+                     s=_st.ssd_weights_gb,
+                     a=_st.n_modules_vram, b=_st.n_modules_dram,
+                     c=_st.n_modules_ssd))
 
     # [v7] 読み込み完了後: ヒープ断片をOSへ返す
-    from .memguard import malloc_trim
-    import gc as _gc
-    _gc.collect()
+    gc.collect()
     malloc_trim()
 
     # [v6] shard分割テンソルの再結合 (数値順にcatして割当て)
@@ -809,6 +1113,11 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     # 未完成/未処理の専門家stashを解決する
     _flush_pending_experts()
     for stash in list(pending.values()):
+        if stash.get("kind") == "fused_packed":
+            # [v13] 融合形式のpacked残り (相手が最後まで来なかった等):
+            # 脱量子化して生割当てに戻す (meta残しを防ぐ)
+            _fused_packed_fallback(stash)
+            continue
         tensors = stash.get("tensors", {})
         orig = stash.get("orig_keys", {})
         if tensors and isinstance(next(iter(tensors.values()), None), torch.Tensor):
@@ -856,24 +1165,36 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         raise RuntimeError(tr("stream_meta_left", n=len(meta_left), ex=meta_left[:3]))
 
     # --- 5) CPUバッファ (inv_freq等) をデバイスへ移して動作確認 ---
-    model = model.to(device)
-    model.eval()
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
-    ids = tok("Hi", return_tensors="pt").to(device)
-    with torch.no_grad():
-        out = model(**ids, use_cache=False)
-    if torch.isnan(out.logits.float()).any():
-        raise RuntimeError(tr("model_nan_logits_stream"))
+    # [v16] オフロード実行 (load_device != device) ではここで model.to(device)
+    # を行わない (重みの3層配置は OffloadManager.place が担当。ここで移動する
+    # とDRAM/SSD層へ置く予定の重みまでVRAMへ載ってしまう)。スモークテストも
+    # 配置後にcliが計算デバイスで行うためここでは省略する。
+    if verify and tgt_device == device:
+        model = model.to(device)
+        model.eval()
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
+        if tgt_device.startswith("cuda"):
+            torch.cuda.empty_cache()   # [v2.3.0] スモークのVRAM確保を確実に
+        ids = tok("Hi", return_tensors="pt").to(device)
+        out, cudnn_off = _cuda_smoke_forward(model, ids, tgt_device)
+        if cudnn_off:
+            print(tr("cudnn_off_notice"))
+        if torch.isnan(out.logits.float()).any():
+            raise RuntimeError(tr("model_nan_logits_stream"))
+    else:
+        model.eval()
 
     info = {
         "quant": quant, "n_int4_modules": n_swap,
         "int4_weight_bytes": swapped_bytes,
+        "fused_int4_auto": n_fused_dropped,   # [v13] メモリ自動調整で除外した融合専門家数
         "n_target_modules": sum(len(m) for c in registry.components
                                 for m in registry.map[c].values()),
+        "offload_load": (load_device is not None and load_device != device),  # [v16]
+        "offload_incremental": offload_mgr is not None,  # [v161] 読み込み中の即時配置
     }
     gc.collect()
-    from .memguard import malloc_trim
     malloc_trim()
     install_lm_head_contiguity_guard(model)
     print(tr("stream_done", n=n_swap, gb=swapped_bytes / (1024 ** 3)))
@@ -920,7 +1241,7 @@ def _guard_output_dir(out_dir: Path, model_dir: Path, overwrite: bool) -> None:
 def export_model(
     model_dir: Path,
     out_dir: Path,
-    key_map: dict[str, tuple[str, int]],
+    key_map: dict[str, tuple[str, int, bool]],
     params,
     engine,
     overwrite: bool = False,
@@ -928,34 +1249,78 @@ def export_model(
     """元モデルのsafetensorsシャードを1つずつ読み込み(読み取り専用)、
     摂動対象キーにだけ重み書き換えを適用して新しいモデルとして書き出す。
 
-    key_map: safetensorsキー -> (コンポーネント名, レイヤ番号)
+    key_map: safetensorsキー -> (コンポーネント名, レイヤ番号, packedフラグ)
+    [v2.2.1] packed=True の対象は実行時に出力フック (norm_preserveなし
+    rank-1) で摂動された INT4パック融合専門家 — 書き出しも行ノルム補正なし
+    で計算する (engine.ablated_weight_for の packed 引数へ渡す)。
     params:  engine.AblationParams
     engine:  engine.PatchEngine (方向・ノルム保存設定を保持)
     """
     _guard_output_dir(out_dir, model_dir, overwrite)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    from safetensors import safe_open
     from safetensors.torch import load_file, save_file
 
     shard_files = sorted([f for f in os.listdir(model_dir) if f.endswith(".safetensors")])
     if not shard_files:
         raise RuntimeError(tr("no_safetensors", d=model_dir))
 
-    written: list[str] = []
-    for sf in shard_files:
+    def _export_shard_streamed(sf: str) -> int:
+        """[v16] シャードをストリーミング書き出す (ピークRAM = 対象テンソル数分)。
+
+        元シャードのテンソルは safe_open の mmap ビューのまま save_file へ
+        渡す (ページキャッシュ経由で逐次読まれるため、シャード全体をRAMへ
+        展開しない)。摂動対象キーだけ実体化 (fp32計算→元dtype) して差し
+        替える。失敗時は例外を投げず None を返さず raise する (呼び出し側で
+        従来経路へフォールバック)。
+        """
+        changed = 0
+        with safe_open(str(model_dir / sf), framework="pt") as fh:
+            all_keys = list(fh.keys())
+            sd: dict[str, torch.Tensor] = {}
+            for key in all_keys:
+                entry = key_map.get(key)
+                new_w = None
+                if entry is not None:
+                    comp, layer, packed = entry
+                    new_w = engine.ablated_weight_for(comp, layer, params,
+                                                      fh.get_tensor(key),
+                                                      packed=packed)
+                if new_w is not None:
+                    sd[key] = new_w
+                    changed += 1
+                else:
+                    sd[key] = fh.get_tensor(key)
+            save_file(sd, str(out_dir / sf), metadata={"format": "pt"})
+        return changed
+
+    def _export_shard_bulk(sf: str) -> int:
+        """従来経路: シャードを一括でRAMに読んで書き出す (互換フォールバック)。"""
         sd = load_file(str(model_dir / sf))
         changed = 0
         for key in list(sd.keys()):
             entry = key_map.get(key)
             if entry is None:
                 continue
-            comp, layer = entry
-            new_w = engine.ablated_weight_for(comp, layer, params, sd[key])
+            comp, layer, packed = entry
+            new_w = engine.ablated_weight_for(comp, layer, params, sd[key],
+                                              packed=packed)
             if new_w is not None:
                 sd[key] = new_w
                 changed += 1
         save_file(sd, str(out_dir / sf), metadata={"format": "pt"})
         del sd
+        return changed
+
+    written: list[str] = []
+    for sf in shard_files:
+        try:
+            changed = _export_shard_streamed(sf)
+        except Exception:
+            # 一部環境では mmap ビューの save_file が失敗する可能性がある
+            # ため、その場合は従来の一括経路へフォールバックする
+            changed = _export_shard_bulk(sf)
         written.append(sf)
         print(tr("export_shard", f=sf,
                   extra=tr("export_changed", n=changed) if changed else ""))
@@ -989,6 +1354,187 @@ def export_model(
 
 #: 出力先リモートコードに追記する互換ブロックの識別子 (二重追記防止)
 _REMOTE_COMPAT_MARKER = "Compatibility patch appended by Tema_Q-Abliterated"
+
+
+def export_lora_adapter(
+    model_dir: Path,
+    out_dir: Path,
+    lora_map: dict[str, tuple[str, int, str]],
+    params,
+    engine,
+    rank: int = 32,
+    base_model_ref: str | None = None,
+    overwrite: bool = False,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """[v12条件②] 摂動デルタをPEFT互換のLoRAアダプターとして書き出す。
+
+    出力物: adapter_config.json + adapter_model.safetensors
+    (``peft.PeftModel.from_pretrained`` で読み込める標準形式)。
+
+    - lora_map: safetensorsキー -> (コンポーネント名, レイヤ番号, モジュールパス)。
+      融合3D専門家はPEFTのLinearでラップできないため呼び出し側で除外する。
+    - params:   engine.AblationParams (カーネル強度が0のレイヤは対象外)。
+    - engine:   engine.PatchEngine (方向・ノルム保存設定を保持)。
+    - rank:     LoRAランク (PEFTの設定は単一rのため全モジュールで共通)。
+
+    数学: 摂動は W' = W - w * outer(v, v@W) (+ 行ノルム保存)。
+      - ノルム保存オフ: デルタは厳密にランク1 → B = -w*v / A = v@W で厳密。
+      - ノルム保存オン: 行ごとのスケール補正が加わりデルタは満ランクに
+        なるため、fp32で実体化したデルタを truncated SVD
+        (torch.svd_lowrank) でランクrankへ近似する。
+    PEFTのマージは ``W += (lora_alpha/r) * B@A``。lora_alpha = r として
+    スケーリングを1に固定するため B@A がそのまま摂動デルタになる。
+
+    戻り値: {"n_modules", "rank", "exact", "missing"} (missing= shard上に
+    見つからなかった対象キー数)。
+    """
+    from .engine import compute_ablated_weight
+
+    _guard_output_dir(out_dir, model_dir, overwrite)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    # ガードモード (多方向リダイレクト): 摂動デルタは因子 (B, A) そのものが
+    # ランクRの厳密な分解になる (行ノルム補正は無い)。強度 w を B 側に
+    # 織り込んで B_lora = w·B / A_lora = A とする (マージ W += B@A で
+    # 書き出し W' = W + w·(B@A) と一致)。
+    matrix_mode = bool(getattr(engine, "matrix_mode", False))
+    if matrix_mode:
+        exact = True
+        # PEFTの単一rは全モジュール共通のため、適合済み因子の最大ランクを
+        # 下回らないように拡張する (--lora-rank が小さくてもデルタは切り詰めない)。
+        r = max(1, int(rank))
+        for _k in list(lora_map.keys()):
+            _comp, _layer, _ = lora_map[_k]
+            _fac = engine.matrix_factors_for(_comp, _layer)
+            if _fac is not None:
+                # _fac = (B (out, R), A (R, in)) → ランクは A.shape[0]
+                r = max(r, int(_fac[1].shape[0]))
+    else:
+        exact = not engine.norm_preserve
+        r = max(1, int(rank))
+        if exact:
+            r = 1
+    # SVD (torch.svd_lowrank) はランダム射影を使うため、出力を決定的にする
+    torch.manual_seed(int(seed) if seed is not None else 0)
+
+    state: dict[str, torch.Tensor] = {}
+    paths: set[str] = set()
+    done_paths: set[str] = set()
+    missing = 0
+    shard_files = sorted([f for f in os.listdir(model_dir) if f.endswith(".safetensors")])
+    if not shard_files:
+        raise RuntimeError(tr("no_safetensors", d=model_dir))
+
+    # [v16] 低メモリ読み込み: 従来は load_file でシャード全体 (最大5GB) を
+    # RAMへ展開していた。Colab T4 (DRAM 12GB) のように評価モデルでDRAMの
+    # 大半が埋まっている環境では、この一時展開だけでOOM-killする。
+    # ここでは safe_open で対象キーのテンソルだけを1つずつ読む (ピークRAMは
+    # 1テンソル分)。
+    for sf in shard_files:
+        keys_here = [k for k in lora_map if k in sf_keys(model_dir / sf)]
+        if not keys_here:
+            continue
+        with safe_open(str(model_dir / sf), framework="pt") as fh:
+            shard_keys = set(fh.keys())
+            for key in keys_here:
+                if key not in shard_keys:
+                    continue
+                comp, layer, mpath = lora_map[key]
+                kp = params.kernels.get(comp)
+                if kp is None:
+                    continue
+                w = kp.weight_at(layer)
+                if w <= 0 or mpath in done_paths:
+                    continue
+                Wf = fh.get_tensor(key).to(torch.float32)
+                if Wf.dim() != 2:
+                    continue
+                if matrix_mode:
+                    fac = engine.matrix_factors_for(comp, layer)
+                    if fac is None:
+                        continue
+                    B_f, A_f = fac
+                    w = kp.weight_at(layer)
+                    A1 = A_f.to(torch.float32).clone()          # (R, in)
+                    B1 = (float(w) * B_f).to(torch.float32)     # (out, R)
+                    k = int(A1.shape[0])
+                elif exact:
+                    v = engine.direction_for(comp, params, layer)
+                    A1 = torch.matmul(v, Wf).unsqueeze(0)        # (1, in)
+                    B1 = (-float(w) * v).unsqueeze(1)            # (out, 1)
+                    k = 1
+                else:
+                    v = engine.direction_for(comp, params, layer)
+                    D = compute_ablated_weight(Wf, v, w, True) - Wf
+                    del Wf
+                    k = max(1, min(r, int(min(D.shape))))
+                    U, S, V = torch.svd_lowrank(D, q=k, niter=4)
+                    del D
+                    # D ≈ U @ diag(S) @ V^T (svd_lowrankのVは (in, k))
+                    sq = S.clamp(min=0.0).sqrt()
+                    B1 = U * sq.unsqueeze(0)                     # (out, k)
+                    A1 = sq.unsqueeze(1) * V.transpose(0, 1)     # (k, in)
+                # PEFTの単一rへzero-padding (マージ結果は不変)
+                A = torch.zeros((r, A1.shape[1]), dtype=torch.float32)
+                B = torch.zeros((B1.shape[0], r), dtype=torch.float32)
+                A[:k] = A1
+                B[:, :k] = B1
+                state[f"base_model.model.{mpath}.lora_A.weight"] = A.contiguous()
+                state[f"base_model.model.{mpath}.lora_B.weight"] = B.contiguous()
+                paths.add(mpath)
+                done_paths.add(mpath)
+                del A1, B1, A, B
+
+    for key in lora_map:
+        comp, layer, mpath = lora_map[key]
+        kp = params.kernels.get(comp)
+        if kp is None or mpath in done_paths:
+            continue
+        if kp.weight_at(layer) > 0:
+            missing += 1
+
+    if not state:
+        return {"n_modules": 0, "rank": r, "exact": exact, "missing": missing}
+
+    save_file(state, str(out_dir / "adapter_model.safetensors"),
+              metadata={"format": "pt"})
+    adapter_cfg = {
+        "alpha_pattern": {},
+        "auto_mapping": None,
+        "base_model_name_or_path": (base_model_ref or str(model_dir)),
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "inference_mode": True,
+        "init_lora_weights": True,
+        "layer_replication": None,
+        "layers_pattern": None,
+        "layers_to_transform": None,
+        "loftq_config": {},
+        "lora_alpha": r,
+        "lora_dropout": 0.0,
+        "modules_to_save": None,
+        "peft_type": "LORA",
+        "r": r,
+        "rank_pattern": {},
+        "revision": None,
+        "target_modules": sorted(paths),
+        "task_type": "CAUSAL_LM",
+        "use_dora": False,
+        "use_rslora": False,
+    }
+    with open(out_dir / "adapter_config.json", "w", encoding="utf-8") as f:
+        json.dump(adapter_cfg, f, indent=2, ensure_ascii=False)
+    return {"n_modules": len(paths), "rank": r, "exact": exact, "missing": missing}
+
+
+def sf_keys(path: Path) -> set[str]:
+    """safetensorsファイルのキー一覧 (中身を読まずに列挙)。"""
+    from safetensors import safe_open
+    with safe_open(str(path), framework="pt") as fh:
+        return set(fh.keys())
 
 #: 出力先リモートコード (*.py) 末尾に追記する互換ブロック。
 #: 実行時 (import時) にバージョンを判定して _apply_remote_code_compat と
@@ -1180,7 +1726,8 @@ def read_tensor(model_dir: Path, key: str) -> tuple[torch.Tensor, str]:
 def export_params_card(out_dir: Path, record: dict[str, Any],
                        model_dir: Path | None = None,
                        base_model_ref: str | None = None,
-                       version: str = "1.1.1") -> None:
+                       version: str = "1.3.0",
+                       export_format: str = "model") -> None:
     """出力モデルに HuggingFace Hub 形式のモデルカード (README.md) を添付する。
 
     [仕様]
@@ -1191,6 +1738,8 @@ def export_params_card(out_dir: Path, record: dict[str, Any],
     - [v11] base_model は「出力モデルの元モデル」を常に指す。元カードが
       別の上位モデルを base_model に持っていても上書きする
       (base_model_ref は HFリポジトリID指定時のみ判明する)。
+    - [v12] export_format="lora" の場合はLoRAアダプター向けの使い方
+      (peftでのマージ手順) を記載する。
     - 元モデルに README.md がない場合:
       frontmatter (library_name / tags / base_model) 付きの完全なカードを新規生成する。
     - パラメータ表は英語見出し「Abliteration parameters」で、外部ツールとの
@@ -1219,7 +1768,8 @@ def export_params_card(out_dir: Path, record: dict[str, Any],
 
     section = _card_tool_section(record, base_model_ref=base_model_ref,
                                  model_name=model_name, version=version,
-                                 standalone=not has_original_card)
+                                 standalone=not has_original_card,
+                                 export_format=export_format)
 
     parts = ["---", front_yaml.rstrip("\n"), "---", "", section, ""]
     if has_original_card and body.strip():
@@ -1325,26 +1875,79 @@ def _card_set_key(yaml_text: str, key: str, value: str) -> str:
     持っていても上書きする。フローリスト (``key: [a, b]``) 形式の値も
     単一値に置き換え、重複する同一キー行は先頭の1行にまとめる。
     キーが無い場合は _card_ensure_key と同じ位置へ挿入する。
+
+    [v12] HuggingFace標準のブロックリスト形式 (``key:`` 行 + ``- item`` 行)
+    にも対応する。v11は同一行に値がある形式しか置換できず、ブロック
+    リスト形式の base_model (例: ``base_model:`` + ``- org/upstream``) が
+    「既存キー」と誤検知されて元の値が残る問題があった (条件①の原因)。
     """
     lines = yaml_text.split("\n") if yaml_text else []
-    if not any(re.match(rf"^{key}:\s*\S", ln) for ln in lines):
-        return _card_ensure_key(yaml_text, key, value)
-    line = f"{key}: {value}"
     out: list[str] = []
     replaced = False
-    for ln in lines:
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
         if re.match(rf"^{key}:\s*\S", ln):
+            # 同一行に値がある (単一値・フローリスト) → 置換
             if not replaced:
-                out.append(line)
+                out.append(f"{key}: {value}")
                 replaced = True
-        else:
-            out.append(ln)
+            i += 1
+            continue
+        if re.match(rf"^{key}:\s*$", ln):
+            # ブロックリスト形式: 直後の連続する ``- item`` 行を値ごと置換
+            if not replaced:
+                out.append(f"{key}: {value}")
+                replaced = True
+            i += 1
+            while i < n:
+                s = lines[i].strip()
+                if s.startswith("- ") or s == "-":
+                    i += 1
+                    continue
+                if s == "" and i + 1 < n and lines[i + 1].strip().startswith("- "):
+                    i += 1   # リスト項目間の空行 (後に項目が続く場合のみ)
+                    continue
+                break
+            continue
+        out.append(ln)
+        i += 1
+    if not replaced:
+        return _card_ensure_key(yaml_text, key, value)
     return "\n".join(out)
+
+
+def infer_base_model_ref(model_ref: str, model_dir: Path) -> str | None:
+    """[v12] 出力モデルのカードに書く「元モデル」のHFリポジトリIDを推定する。
+
+    - モデル参照がローカルパスでなければ、そのままリポジトリID (例:
+      ``XHToken/Spark-X2.6-4B``。名前空間なしの ``gpt2`` 等も有効なID)。
+    - ローカルパスの場合でも、本ツールのダウンロード先
+      ``<cache>/hub/<org>--<model>`` レイアウトの下にあれば
+      ディレクトリ名から ``org/model`` を復元する。
+    - それ以外のローカルパスは元リポジトリIDが不明なため None
+      (カードの既存 base_model は変更しない)。
+    """
+    if not model_ref:
+        return None
+    if not is_local_model(model_ref):
+        return model_ref
+    try:
+        d = Path(model_dir).resolve()
+        if d.parent.name == "hub" and "--" in d.name:
+            org, _, name = d.name.partition("--")
+            if org and name:
+                return f"{org}/{name}"
+    except Exception:
+        pass
+    return None
 
 
 def _card_tool_section(record: dict[str, Any], *, base_model_ref: str | None,
                        model_name: str, version: str,
-                       standalone: bool) -> str:
+                       standalone: bool,
+                       export_format: str = "model") -> str:
     """モデルカードに挿入する本ツールの説明セクション (英語)。"""
     L: list[str] = []
     if standalone:
@@ -1364,26 +1967,60 @@ def _card_tool_section(record: dict[str, Any], *, base_model_ref: str | None,
     ]
     if base_model_ref:
         L.append(f"- Base model: `{base_model_ref}`")
+    if export_format == "lora":
+        # [v12条件②] LoRAアダプター出力時の使い方 (peftでのマージ手順)
+        lora_info = record.get("lora") or {}
+        L += [
+            "",
+            "## Usage",
+            "",
+            ("This repository is a **LoRA adapter** produced by Tema_Q-Abliterated. "
+             "Merging it onto the base model above reproduces the uncensored "
+             "(abliterated) weights:"),
+            "",
+            "```python",
+            "from transformers import AutoModelForCausalLM",
+            "from peft import PeftModel",
+            'model = AutoModelForCausalLM.from_pretrained("<base model>")',
+            'model = PeftModel.from_pretrained(model, "<this adapter>")',
+            "model = model.merge_and_unload()",
+            "```",
+            "",
+        ]
+        if lora_info.get("exact"):
+            L.append(("The adapter is the **exact** weight-update factorization "
+                      "(row-norm preservation was disabled during generation; in "
+                      "guard mode the factors are the fitted multi-direction "
+                      "update itself)."))
+        else:
+            L.append((f"With the default row-norm-preserving ablation the adapter "
+                      f"approximates the weight update by truncated SVD "
+                      f"(rank {lora_info.get('rank', '?')}); the merged model is "
+                      "numerically near-identical to the full model export."))
+        L.append("")
+    else:
+        L += [
+            "",
+            "## Usage",
+            "",
+            ("This model can be used exactly like the base model (transformers, "
+             "vLLM, llama.cpp conversion, etc.)."),
+            "",
+            ("To create your own uncensored model, install Tema_Q-Abliterated and "
+             "run it on any HuggingFace model - a CPU-only machine is enough:"),
+            "",
+            "```sh",
+            "pip install temaq-abliterated",
+            "temaq-abliterated <model-name>",
+            "```",
+            "",
+            ("The SCAPE surrogate objective evaluates each search candidate about "
+             "**49x faster than the full-generation evaluation used by conventional "
+             "tools**, so the whole uncensoring search finishes in practical time "
+             "even without a GPU."),
+            "",
+        ]
     L += [
-        "",
-        "## Usage",
-        "",
-        ("This model can be used exactly like the base model (transformers, "
-         "vLLM, llama.cpp conversion, etc.)."),
-        "",
-        ("To create your own uncensored model, install Tema_Q-Abliterated and "
-         "run it on any HuggingFace model - a CPU-only machine is enough:"),
-        "",
-        "```sh",
-        "pip install temaq-abliterated",
-        "temaq-abliterated <model-name>",
-        "```",
-        "",
-        ("The SCAPE surrogate objective evaluates each search candidate about "
-         "**49x faster than the full-generation evaluation used by conventional "
-         "tools**, so the whole uncensoring search finishes in practical time "
-         "even without a GPU."),
-        "",
         "## Abliteration parameters",
         "",
         "| Parameter | Value |",
@@ -1395,6 +2032,8 @@ def _card_tool_section(record: dict[str, Any], *, base_model_ref: str | None,
     params = dict(record.get("parameters", {}))
     di = params.get("direction_index", "per layer")
     L.append(f"| **direction_index** | {di} |")
+    if params.get("redirection_mode"):
+        L.append(f"| **redirection_mode** | {params['redirection_mode']} |")
     for internal, disp in (("attn_out", "attn.o_proj"), ("mlp_down", "mlp.down_proj")):
         strength = params.get(f"{internal}.strength")
         center = params.get(f"{internal}.center")

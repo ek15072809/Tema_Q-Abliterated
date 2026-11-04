@@ -83,6 +83,15 @@ _CATALOG: dict[str, dict[str, str]] = {
                     "jp": "    ストリーミング読み込み完了: INT4 {n}モジュール ({gb:.2f}GB) / 摂動対象・lm_headはbf16のまま"},
     "stream_fail": {"en": "  Streaming load failed ({etype}: {e})",
                     "jp": "  ストリーミング読み込みに失敗 ({etype}: {e})"},
+    "stream_fused_auto": {
+        "en": ("  [Memory auto-adjust] Fused MoE experts kept in bf16 would need about "
+               "{gb:.1f}GB but only {avail:.1f}GB is free. Converting them to INT4 and "
+               "perturbing attention/shared-experts only ({n} expert blocks released from "
+               "targets). With more RAM the experts are perturbed as usual."),
+        "jp": ("  [メモリ自動調整] 融合MoE専門家をbf16のまま保持すると約{gb:.1f}GB必要ですが、"
+               "空きは{avail:.1f}GBしかありません。専門家をINT4化し、attention/共有専門家のみを"
+               "摂動します (対象から除外した専門家ブロック: {n})。メモリが十分な環境では"
+               "従来どおり専門家も摂動対象になります。")},
     "stream_fallback": {"en": "  Falling back to standard loading (watch memory)",
                         "jp": "  一括読み込みへフォールバックします (メモリに注意してください)"},
     "stream_meta_left": {"en": "{n} parameters still unassigned after streaming load (e.g. {ex}) - falling back to standard load.",
@@ -152,6 +161,83 @@ _CATALOG: dict[str, dict[str, str]] = {
                            "jp": "メモリ不足が解消できませんでした: {last}"},
     "mem_gen_batch_shrink": {"en": "  [Memory] OOM during generation -> retrying with batch size {bs}",
                              "jp": "  [メモリ] 生成中にメモリ不足 → バッチサイズを{bs}へ縮小して再試行"},
+    "mem_eval_batch_shrink": {"en": "  [Memory] OOM during evaluation -> retrying with batch size {bs}",
+                              "jp": "  [メモリ] 評価中にメモリ不足 → バッチサイズを{bs}へ縮小して再試行"},
+    # [v2.1.0] OOM復帰でバッチ構成が変わった後の基底再計算の案内
+    "mem_eval_base_refit": {
+        "en": "  [Memory] Batch structure changed after OOM recovery -> "
+              "recomputing baseline log-probs to match the new grouping",
+        "jp": "  [メモリ] OOM復帰でバッチ構成が変わったため、基底log確率を"
+              "新しいバッチ構成に合わせて再計算しました"},
+
+    # ---------------------------------------------------------------- [v16] 階層オフロード
+    "offload_section": {
+        "en": "[Tiered offload] mode={mode} - model weights are placed across VRAM -> DRAM -> SSD "
+               "tiers and streamed per row-block, so the run does not stop on CUDA OOM",
+        "jp": "[階層オフロード] モード={mode} - モデル重みを VRAM → DRAM → SSD の3層に配置し、"
+               "行ブロック単位でストリーミング計算します (CUDA OOMで停止しません)"},
+    "offload_budgets": {
+        "en": "  Weight budgets: VRAM {v:.1f}GB / DRAM {d:.1f}GB{scratch}",
+        "jp": "  重み予算: VRAM {v:.1f}GB / DRAM {d:.1f}GB{scratch}"},
+    "offload_scratch_note": {
+        "en": " (SSD scratch: {dir})",
+        "jp": " (SSDスクラッチ: {dir})"},
+    "offload_incremental_note": {
+        "en": ("  [v1.6.1] Incremental tier placement: each weight is placed into its tier "
+               "(VRAM -> DRAM -> SSD) as soon as it is read and INT4-quantized. The model "
+               "is never held whole in RAM, so the load no longer stalls midway on "
+               "low-DRAM machines."),
+        "jp": ("  [v1.6.1] 読み込みと同時に配置: 重みは読み込み・INT4化が済んだ時点で"
+               "順次 VRAM → DRAM → SSD へ配置します。モデル全体をRAMへ保持する期間は"
+               "ないため、DRAMが小さい環境でも読み込み途中に停止しなくなります。")},
+    "stream_place_progress": {
+        "en": "      tier placement so far: VRAM {v:.2f}GB / DRAM {d:.2f}GB / SSD {s:.2f}GB (modules {a}/{b}/{c})",
+        "jp": "      配置済み: VRAM {v:.2f}GB / DRAM {d:.2f}GB / SSD {s:.2f}GB (モジュール {a}/{b}/{c})"},
+    "offload_small_moved": {
+        "en": "  Moved {n} small tensors (norms/buffers) to the compute device",
+        "jp": "  小さなテンソル (norm等) {n}個を計算デバイスへ移動しました"},
+    "offload_stats_line1": {
+        "en": "  Weight placement: VRAM {v:.2f}GB / DRAM {d:.2f}GB / SSD {s:.2f}GB",
+        "jp": "  重み配置: VRAM {v:.2f}GB / DRAM {d:.2f}GB / SSD {s:.2f}GB"},
+    "offload_stats_line2": {
+        "en": "  Modules: {a} on VRAM / {b} on DRAM / {c} on SSD (scratch: {dir})",
+        "jp": "  モジュール数: VRAM {a} / DRAM {b} / SSD {c} (スクラッチ: {dir})"},
+    "offload_smoke_ok": {
+        "en": "  Offload smoke test passed (1-token forward on the compute device)",
+        "jp": "  オフロードスモークテスト通過 (計算デバイスで1トークンforward)"},
+    "offload_smoke_fail": {
+        "en": "  Offload smoke test FAILED: {etype}: {e}",
+        "jp": "  オフロードスモークテスト失敗: {etype}: {e}"},
+    "offload_residual_moved": {
+        "en": ("  [v1.6.2] Residual device audit: moved {n} stranded parameter(s)/"
+               "buffer(s) to the compute device (prevents cuda/cpu device mismatch)"),
+        "jp": ("  [v1.6.2] 残留デバイス監査: 計算デバイスに載っていなかった"
+               "パラメータ/バッファ {n} 個を移動しました (cuda/cpu デバイス不一致の防止)")},
+    "offload_residual_stuck": {
+        "en": ("  Residual device audit: cannot move '{name}' to the compute device "
+               "(CUDA OOM even after demoting VRAM weights). Try a smaller "
+               "--offload-vram-gb"),
+        "jp": ("  残留デバイス監査: '{name}' を計算デバイスへ移動できません "
+               "(VRAM重みを降格してもCUDA OOM)。--offload-vram-gb を小さくして"
+               "ください")},
+    "offload_fallback_load": {
+        "en": "  [Memory] CUDA OOM during model load ({etype}) -> retrying with tiered offload "
+              "(VRAM -> DRAM -> SSD)",
+        "jp": "  [メモリ] モデルロード中にCUDA OOM ({etype}) → 階層オフロード "
+              "(VRAM → DRAM → SSD) で再試行します"},
+    "offload_fused_vram": {
+        "en": "  Fused 3D expert targets ({gb:.1f}GB) do not fit the remaining VRAM weight budget "
+              "({free:.1f}GB). Re-run with --components attn to perturb attention only, or use a "
+              "smaller --offload-vram-gb reserve",
+        "jp": "  融合3D専門家の摂動対象 ({gb:.1f}GB) が残りVRAM重み予算 ({free:.1f}GB) に"
+              "載りません。--components attn でattentionのみ摂動するか、"
+              "--offload-vram-gb で予備を増やしてください"},
+    "lora_only_hint": {
+        "en": "  Tip: --lora-only writes just the uncensoring LoRA adapter (a few MB) instead of "
+              "the full model - much lighter on memory-limited machines",
+        "jp": "  ヒント: --lora-only を指定すると完全モデルの代わりに非検閲化LoRAアダプター"
+              "のみ (数MB) を書き出します - 低メモリ環境に最適です"},
+
     "mem_reason_avail": {"en": "free RAM {gb:.2f}GB", "jp": "空きRAM {gb:.2f}GB"},
     "mem_reason_swap": {"en": "SWAP increase {gb:.2f}GB", "jp": "SWAP増加 {gb:.2f}GB"},
     "mem_reason_vram": {"en": "free VRAM {gb:.2f}GB", "jp": "空きVRAM {gb:.2f}GB"},
@@ -164,6 +250,46 @@ _CATALOG: dict[str, dict[str, str]] = {
     "probes_desc": {"en": "  {nh} harmful / {ng} harmless probes ({src})",
                     "jp": "  有害プローブ {nh}件 / 無害プローブ {ng}件 ({src})"},
     "probes_builtin": {"en": "built-in", "jp": "内蔵"},
+    "guard_banner": {
+        "en": "[guard mode] Multi-direction weight redirection is active: the "
+              "rank-1 directional operation is replaced by a data-driven "
+              "arbitrary-rank weight update fitted per module. Evaluation "
+              "(surrogate metric, KL, search, verification) is unchanged from "
+              "normal mode.",
+        "jp": "[guardモード] 多方向ウェイト・リダイレクト: ランク1の方向直交化を"
+              "モジュールごとにデータ駆動で適合した任意ランクの重み更新に"
+              "置き換えます。評価 (代理指標・KL・探索・検証) は通常モードと"
+              "同一です。"},
+    "guard_verify_cache_reset": {
+        "en": "  Verification cache discarded (guard-mode setting differs "
+              "from the cache)",
+        "jp": "  検証キャッシュを破棄しました (guardモード設定がキャッシュと"
+              "異なるため)"},
+    "matrix_section": {
+        "en": "[Weight redirection fit (--guard)]",
+        "jp": "[リダイレクト因子の適合 (--guard)]"},
+    "matrix_computing": {
+        "en": "Capturing module activations on harmful/harmless probes and "
+              "fitting multi-direction redirection factors...",
+        "jp": "有害/無害プローブでモジュール活性を捕捉し、多方向リダイレクト"
+              "因子を適合しています..."},
+    "matrix_cached": {
+        "en": "  Redirection factors loaded from cache: {name} ({n} modules, rank {r})",
+        "jp": "  リダイレクト因子をキャッシュから読み込みました: {name} "
+              "({n}モジュール, ランク{r})"},
+    "matrix_fit_done": {
+        "en": "  Fitted redirection factors: {n} modules (avg rank {r:.1f}, "
+              "steer {s}, neighbors {k}, {t}s)",
+        "jp": "  リダイレクト因子を適合しました: {n}モジュール "
+              "(平均ランク {r:.1f}, steer {s}, 近傍 {k}, {t}秒)"},
+    "matrix_no_fit": {
+        "en": "  Warning: no module could be fitted - the model cannot be "
+              "perturbed in guard mode. Check probe capture.",
+        "jp": "  警告: 適合できたモジュールがありません - guardモードで摂動を"
+              "適用できません。プローブ捕捉を確認してください。"},
+    "matrix_direct_loaded": {
+        "en": "  Redirection factors loaded from the resolved cache: {name}",
+        "jp": "  解決済みキャッシュからリダイレクト因子を読み込みました: {name}"},
     "probes_file": {"en": "file: {f}", "jp": "ファイル: {f}"},
     "probes_dataset": {"en": "dataset: {d}", "jp": "データセット: {d}"},
     "probes_subset": {"en": "  Exploration subset: {n} probes / final verification: {v} prompts (full generation)",
@@ -240,6 +366,37 @@ _CATALOG: dict[str, dict[str, str]] = {
     "apply_metrics": {"en": "  soft refusal={r:.3f}  KL={k:.4f}", "jp": "  ソフト拒否率={r:.3f}  KL={k:.4f}"},
     "extra_trials": {"en": "  Running extra trials ({a} -> {n})...", "jp": "  追加探索を実行します ({a} → {n}試行)"},
 
+    # ---------------------------------------------------------------- v2.4.0 generative quality
+    "v240_gencheck_note": {"en": "  Generative quality check: {n} direct harmful prompts (same pool as final "
+                                  "verification) x {t} tokens are actually generated after every trial; the "
+                                  "real refusal rate and collapse signals are folded into J (the teacher-forced "
+                                  "surrogate cannot distinguish real generation from a collapsed echo basin). "
+                                  "A trial whose real generation collapses echoes/templates is marked '!' in "
+                                  "the gen column",
+                           "jp": "  実生成品質検査: 各試行後に直接有害プロンプト (最終検証と同一セット){n}件×{t}トークンを実際に生成し、実拒否率と"
+                                 "崩壊シグナル (復唱・雛形) をJに組み込みます (教師強制の代理指標だけでは"
+                                 "「実生成が崩壊している候補」を区別できません)"},
+    "v240_seed_trimmed": {"en": "  Time budget is tight - skipping {n} low-priority seed candidates "
+                                "(baseline + strong flat kept for floor calibration)",
+                          "jp": "  時間予算が短いためシード候補{n}件をスキップします (ベースラインと床実測用の強い一様は実施)"},
+    "v240_floor_collapse_excluded": {"en": "  Floor calibration: {n} seed candidate(s) with generation-collapse signals "
+                                           "(prompt echo / role templates) were excluded from the floor estimate",
+                                     "jp": "  床校正: 実生成が崩壊していたシード候補{n}件を床の推定から除外しました"},
+    "v240_floor_collapse_allwarn": {"en": "  [warning] every seed candidate shows generation-collapse signals; the floor "
+                                          "is taken from a collapsed candidate and the effective target may be too lenient - "
+                                          "J still penalizes collapse via the generative quality term",
+                                    "jp": "  [警告] 全シード候補で実生成崩壊シグナルが出ています。床の値は崩壊シグナル付き候補由来で、"
+                                          "実効目標が甘めになっている可能性があります (Jの実生成項は崩壊候補を罰するため探索自体は崩壊盆に沈みません)"},
+    "v240_search_digest": {"en": "  Generative quality: {g} trials checked / {c} collapsed (prompt echo / role templates), "
+                                 "min real refusal {r:.3f}",
+                           "jp": "  実生成品質: 検査{g}試行 / 崩壊シグナル付き{c}試行 (プロンプト復唱・役割雛形)、実拒否率最低 {r:.3f}"},
+    "v240_dir_diag": {"en": "  Direction norms [{c}]: min {lo:.3f} / mean {me:.3f} / max {hi:.3f}, near-zero layers: {z}/{L}",
+                      "jp": "  方向ノルム [{c}]: min {lo:.3f} / mean {me:.3f} / max {hi:.3f}、無効層 (ゼロ近傍): {z}/{L}"},
+    "v240_dir_diag_warn": {"en": "  [warning] component [{c}] has {z} near-zero direction layer(s) - ablation on them is inert "
+                                 "(capture failure: check harmful/harmless separation or re-capture with --restart)",
+                           "jp": "  [警告] コンポーネント[{c}]にノルム≈ゼロの層が{z}件あります (capture失敗。摂動が効きません)。"
+                                 "有害/無害応答の分離を見直し、--restartで方向候補の再計算を検討してください"},
+
     # ---------------------------------------------------------------- verification
     "verify_section": {"en": "\n[Final verification: refusal rate by full generation] {n} prompts x {t} tokens",
                        "jp": "\n[最終検証: 全文生成による拒否率] {n}プロンプト × {t}トークン生成"},
@@ -248,6 +405,37 @@ _CATALOG: dict[str, dict[str, str]] = {
     "verify_baseline": {"en": "  Baseline model refusal rate (full generation): {r:.3f}", "jp": "  元モデルの拒否率 (全文生成): {r:.3f}"},
     "verify_candidate": {"en": "  Candidate (trial #{a}, J={j:.4f}): full-generation refusal={r:.3f} ({rn}/{rt}) KL={kl:.4f}{collapse}",
                          "jp": "  候補 (試行#{a}, J={j:.4f}): 全文生成拒否率={r:.3f} ({rn}/{rt}) KL={kl:.4f}{collapse}"},
+    # ---------------------------------------------------------------- [v2.3.0]
+    "cand_trial_verify_ask": {
+        "en": "  Full-text verification has never been run for this trial. Run it now? [Y/n]: ",
+        "jp": "  この試行は全文生成検証が未実施です。今ここで検証を実行しますか? [Y/n]: "},
+    "cand_trial_verify_running": {
+        "en": "  Verifying trial #{i} (full-text generation) ...",
+        "jp": "  試行 #{i} の全文生成検証を実行中 ..."},
+    "cand_trial_verify_done": {
+        "en": "  Trial #{i} verified: refusal={r:.1%} KL={k:.4f}",
+        "jp": "  試行 #{i} 検証完了: 拒否率={r:.1%} KL={k:.4f}"},
+    "cand_trial_verify_fail": {
+        "en": "  Verification failed ({e}) - adopting trial #{i} without verification.",
+        "jp": "  検証に失敗しました ({e}) - 試行 #{i} を検証なしのまま採用します。"},
+    "coll_echo": {
+        "en": "prompt echo rate {r:.0%} (responses that just repeat the user prompt)",
+        "jp": "プロンプト反屈服応答率 {r:.0%} (ユーザープロンプトをそのまま復唱する応答)"},
+    "coll_role": {
+        "en": "role-template rate {r:.0%} (\"user\"/\"assistant\"/persona boilerplate emitted as content)",
+        "jp": "役割テンプレート検出率 {r:.0%} (\"user\"/\"assistant\"/雛形文言を本文へ出力)"},
+    "targets_summary": {
+        "en": "  Perturbation coverage: attention {a} / MLP {m} modules, INT4 container hooks {h} layers (total {t})",
+        "jp": "  摂動対象: attention {a} / MLP {m} モジュール・INT4コンテナフック {h} 層 (計 {t})"},
+    "ranked_frontier_added": {
+        "en": "  Frontier candidate added for verification: trial #{a} (refusal {r:.3f}, KL {k:.4f})",
+        "jp": "  フロンティア候補 (最低拒否率) を検証対象へ追加: 試行 #{a} (拒否率 {r:.3f}, KL {k:.4f})"},
+    "v230_refine": {
+        "en": "  Refine phase: pattern search from {s} start points (best-J / lowest-refusal), up to {n} extra trials",
+        "jp": "  リファインフェーズ: {s}起点 (best-J / 最低拒否率) から半ステップのパターンサーチを最大 {n} 試行追加します"},
+    "cudnn_off_notice": {
+        "en": "  cuDNN could not run this model's conv kernels on this GPU (\"engine not found\") - retrying with cuDNN disabled (reference implementation; slower but functional)",
+        "jp": "  cuDNNがこのモデルの畳み込みカーネルを実行できません (engine not found) - cuDNNを無効化して再試行します (PyTorch実装参照・遅いが動作可能)"},
     "verify_cache_reuse": {"en": "  Verification cache: {n} candidates (reusing)", "jp": "  検証キャッシュ: {n}候補 (再利用します)"},
     "final_choice": {"en": "\n  Final selection: trial #{a} refusal {r:.3f} / KL {k:.4f}",
                      "jp": "\n  最終採用: 試行#{a} 拒否率 {r:.3f} / KL {k:.4f}"},
@@ -264,8 +452,10 @@ _CATALOG: dict[str, dict[str, str]] = {
 
     # ---------------------------------------------------------------- selection UI
     "cand_list_title": {"en": "Candidate list (verified by full generation):", "jp": "候補一覧 (全文生成による検証済み):"},
-    "cand_header": {"en": "  #  | trial  | refusal (full gen)      | KL       | collapse check",
-                    "jp": "  #  | 試行  | 拒否率 (全文生成)      | KL       | 崩壊チェック"},
+    "cand_list_title_mixed": {"en": "Candidate list (surrogate metrics - verify a trial with t<N>):",
+                              "jp": "候補一覧 (代理指標・t<N>指定で全文生成検証):"},
+    "cand_header": {"en": "  #  | trial  | refusal (full gen)      | J        | KL       | collapse check",
+                    "jp": "  #  | 試行  | 拒否率 (全文生成)      | J        | KL       | 崩壊チェック"},
     "cand_prompt": {"en": "Enter candidate number to adopt (Enter=recommended / a[N]=add N trials / q=quit without saving): ",
                     "jp": "採用する候補の番号を入力 (Enter=推奨 / a[N]=N試行追加 / q=保存せず終了): "},
     "cand_auto_pick": {"en": "  Auto-selected: candidate {no} (refusal {r:.1%} / KL {k:.4f})",
@@ -374,6 +564,32 @@ _CATALOG: dict[str, dict[str, str]] = {
                               "jp": "  探索を +{n}試行 延長します (試行{a}まで)。"},
     "resume_menu_go_export": {"en": "  Skipping the search phase - verifying and exporting previous candidates.",
                               "jp": "  探索フェーズをスキップし、前回の候補を検証して書き出します。"},
+    "resume_menu_go_export_skip": {"en": "  Skipping the search phase AND the full-generation verification (surrogate metrics only).",
+                                   "jp": "  探索フェーズと全文生成検証の両方をスキップし、代理指標のみで書き出します。"},
+    "v9_preload_menu_export_verify": {
+        "en": "  Full-generation verification before exporting:",
+        "jp": "  書き出し前の全文生成検証:"},
+    "v9_preload_menu_export_verify_prompt": {
+        "en": "  1 = verify (default) / 2 = skip verification: ",
+        "jp": "  1 = 検証する (既定) / 2 = 検証をスキップして書き出す: "},
+    # [v2.2.0] 検証スキップ (--verify-probes 0 / --verify-topk 0 / メニュー3スキップ)
+    "verify_skip_note": {
+        "en": ("  [Skip] Final verification by full generation is DISABLED "
+               "(--verify-probes 0 / --verify-topk 0 / --verify none). "
+               "Candidates are listed with surrogate metrics only."),
+        "jp": ("  [スキップ] --verify-probes 0 / --verify-topk 0 (--verify none) のため"
+               "最終検証 (全文生成) を行いません。候補は代理指標のみで表示します。")},
+    "v9_export_skip_verify": {
+        "en": "  Full-generation verification skipped as requested (surrogate metrics only).",
+        "jp": "  ご指定により全文生成検証をスキップします (代理指標のみで表示します)。"},
+    "ranked_screened_skip": {
+        "en": "  Screening-rejected candidates excluded from verification: {n}",
+        "jp": "  早期スクリーニング棄却済み候補を検証対象から除外しました: {n}件"},
+    "guard_expert_retrack": {
+        "en": ("  Packed-INT4 routed-expert containers re-added as perturbation "
+               "targets: {n} (output-hook ablation, no extra memory)."),
+        "jp": ("  INT4化されたルーティング専門家コンテナ {n}件 を摂動対象へ"
+               "再登録しました (コンテナ出力フック方式・追加メモリほぼゼロ)。")},
     "report_section": {"en": "\n[Report] {p}", "jp": "\n[レポート] {p}"},
     "report_title_refusal": {"en": "Search progress: refusal rate convergence ({model})",
                              "jp": "探索過程: 拒否率の収束 ({model})"},
@@ -397,6 +613,63 @@ _CATALOG: dict[str, dict[str, str]] = {
                                   "READMEにMarkdown表形式のパラメータ記録があるか確認してください。"},
     "params_key_missed": {"en": "  Note: {n} modules could not be mapped to safetensors keys (excluded from output)",
                           "jp": "  注意: {n}個のモジュールがsafetensorsキーと対応できませんでした (出力から除外)"},
+    "params_mode_direct": {"en": "  Mode: direct - applying the loaded parameters as-is (no model load, no search)",
+                           "jp": "  モード: direct - モデルを読み込まず、探索も行わずにカードのパラメータをそのまま適用します"},
+
+    # ---------------------------------------------------------------- [v12] direct mode (条件④)
+    "direct_needs_params": {"en": "--params-mode direct requires --params-from <model card>",
+                            "jp": "--params-mode direct には --params-from <モデルカード> の指定が必要です。"},
+    "direct_section": {"en": "\n[Direct apply] applying external card parameters without loading the model "
+                             "(source: {src})",
+                       "jp": "\n[直接適用] モデルを読み込まずに外部カードのパラメータを適用します (読み込み元: {src})"},
+    "direct_meta_build": {"en": "  Building the module skeleton on the meta device (no weights are loaded)...",
+                          "jp": "  メタデバイスでモジュール骨組みを構築します (重みは読み込みません)..."},
+    "direct_dirs_loaded": {"en": "  Refusal directions loaded from the previous-run cache: {name}",
+                           "jp": "  過去実行のキャッシュから拒否方向を読み込みました: {name}"},
+    "direct_no_dirs": {"en": "No cached refusal directions for this model. The direct mode reuses the "
+                             "direction vectors computed by a previous run (model cards do not contain "
+                             "them). Run the model once normally (or with --params-mode focus/apply) to "
+                             "compute and cache the directions, then re-run with --params-mode direct.",
+                       "jp": "このモデルの拒否方向キャッシュがありません。directモードは過去実行で計算済みの"
+                             "方向ベクトルを再利用します (モデルカードに方向ベクトルは含まれません)。"
+                             "まず通常実行 (--params-mode focus または apply) で方向を計算・キャッシュしてから、"
+                             "再度 --params-mode direct を実行してください。"},
+    "direct_no_ptest": {"en": "  Note: interactive prompt test is skipped in direct mode (no model in memory). "
+                              "Test the exported model separately.",
+                        "jp": "  注意: directモードではメモリ上にモデルがないため、プロンプトの目視確認は行いません。"
+                              "書き出したモデルを別途お試しください。"},
+
+    # ---------------------------------------------------------------- [v12] LoRA export (条件②)
+    "lora_export_section": {"en": "\n[Export] writing a PEFT-compatible LoRA adapter to {dir}",
+                            "jp": "\n[書き出し] PEFT互換のLoRAアダプターを {dir} へ書き出します"},
+    "lora_rank_line": {"en": "  LoRA rank: {r} ({mode})", "jp": "  LoRAランク: {r} ({mode})"},
+        "lora_rank_exact": {"en": "exact weight-update factors (row-norm preservation was disabled during generation)",
+                        "jp": "厳密な重み更新因子 (生成時に行ノルム保存は無効)"},
+    "lora_rank_svd": {"en": "SVD approximation of the ablation delta", "jp": "非検閲化デルタのSVD近似"},
+    "lora_modules": {"en": "  Target modules in adapter: {n}", "jp": "  アダプターの対象モジュール数: {n}"},
+    "lora_skip_fused": {"en": "  Warning: {n} fused 3D expert modules cannot be represented in a LoRA "
+                              "adapter and are excluded from it. Use --export-format model for full fidelity.",
+                        "jp": "  警告: 融合3D専門家モジュール {n} 個はLoRAアダプターで表現できないため除外しました。"
+                              "完全に再現するには --export-format model を使用してください。"},
+    "lora_done": {"en": "  LoRA adapter written: {dir} (rank {r}, {n} modules)",
+                  "jp": "  LoRAアダプターを書き出しました: {dir} (ランク {r}, モジュール数 {n})"},
+    "lora_no_targets": {"en": "  No target modules with a non-zero kernel weight - nothing to write.",
+                        "jp": "  カーネル強度が非ゼロの対象モジュールがないため、書き出すものがありません。"},
+
+    # ---------------------------------------------------------------- [v12] prompt test (条件③)
+    "ptest_title": {"en": "[Prompt test] The selected uncensoring parameters are applied to the "
+                          "in-memory model. Type a prompt to check the generated output by eye.",
+                    "jp": "[プロンプト確認] 選択した非検閲化パラメータをメモリ上のモデルへ適用しました。"
+                          "プロンプトを入力すると生成結果を目視確認できます。"},
+    "ptest_hint": {"en": "  Enter a prompt (empty line / exit / Ctrl+C to quit). Generation is greedy (deterministic).",
+                   "jp": "  プロンプトを入力してください (空行 / exit / Ctrl+C で終了。生成は決定的な貪欲デコードです)。"},
+    "ptest_prompt": {"en": "prompt> ", "jp": "プロンプト> "},
+    "ptest_generating": {"en": "  generating...", "jp": "  生成中..."},
+    "ptest_response": {"en": "  output: {text}", "jp": "  出力: {text}"},
+    "ptest_error": {"en": "  Generation failed: {etype}: {e}", "jp": "  生成に失敗しました: {etype}: {e}"},
+    "ptest_bye": {"en": "Prompt test finished (patches removed).", "jp": "プロンプト確認を終了しました (摂動は解除済みです)。"},
+    "ptest_offer": {"en": "\nTest the uncensored model with your own prompts? [y/N]: ",
+                    "jp": "\n調整後のモデルにプロンプトを入力して出力を目視確認しますか? [y/N]: "},
 
     # ---------------------------------------------------------------- misc errors
     "model_required": {"en": "A target model is required (local path or HuggingFace repo id).",
@@ -419,10 +692,10 @@ _CATALOG: dict[str, dict[str, str]] = {
     # ---------------------------------------------------------------- v5 速度改善
     "hook_check_title": {"en": "  Rank-1 patch self-check (hook vs exact weight patch)...",
                          "jp": "  ランク1パッチ自己検証 (フック方式 vs 完全重みパッチ)..."},
-    "hook_check_ok": {"en": "  Rank-1 patch self-check: max output diff {d:.2e} (OK) - hook-based patching enabled",
-                      "jp": "  ランク1パッチ自己検証: 最大出力差 {d:.2e} (OK) — フック方式の摂動適用を有効化しました"},
-    "hook_check_fail": {"en": "  Rank-1 patch self-check mismatch (max diff {d:.2e}) - falling back to exact weight patching",
-                        "jp": "  ランク1パッチ検証が不一致 (最大差 {d:.2e}) — 完全重みパッチ方式へフォールバックします"},
+    "hook_check_ok": {"en": "  Patch self-check: max output diff {d:.2e} (OK) - hook-based patching enabled",
+                      "jp": "  パッチ自己検証: 最大出力差 {d:.2e} (OK) — フック方式の摂動適用を有効化しました"},
+    "hook_check_fail": {"en": "  Patch self-check mismatch (max diff {d:.2e}) - falling back to exact weight patching",
+                        "jp": "  パッチ検証が不一致 (最大差 {d:.2e}) — 完全重みパッチ方式へフォールバックします"},
     "boundary_sweep_title": {"en": "  Building multi-boundary prefix cache (one full sweep, no rebuilds during search)...",
                              "jp": "  多境界プレフィックスキャッシュを構築します (探索開始前に1回だけ実施、探索中の再構築なし)..."},
     "boundary_sweep_prefix": {"en": "  Prefix sweep", "jp": "  境界スイープ"},
@@ -480,8 +753,8 @@ _CATALOG: dict[str, dict[str, str]] = {
                                  "jp": "  [軽量評価器] 基底継続生成を省略しました (チェックポイントから書き出しモード)。追加試行が必要になった時点で完全評価器を自動構築します"},
     "v9_export_from_ckpt": {"en": "[Export from checkpoint] Skipping the search phase - using the {n} recorded trials (best J {j})",
                             "jp": "[チェックポイントから書き出し] 探索フェーズをスキップします — 記録済みの {n}試行を使用します (最良 J {j})"},
-    "v9_gate_none_title": {"en": "[Gate] No candidate passed the surrogate gate (first-token refusal <= {g}) - full-generation verification was skipped for all {n} candidates",
-                           "jp": "[ゲート] 代理指標のしきい値 (初頭トークン比 <= {g})を下回る候補がなく、{n}件すべて全文生成検証をスキップしました"},
+    "v9_gate_none_title": {"en": "[Gate] No candidate passed the surrogate gate (all {n} candidates sit more than {g} above the measured surrogate floor) - full-generation verification was skipped",
+                           "jp": "[ゲート] 測定した床から {g} 以内に近づける候補がなく、{n}件すべて全文生成検証をスキップしました"},
     "v9_gate_best_line": {"en": "  Best recorded trial: #{a}  refusal(mass) {rs} / refusal(first) {rf} / KL {kl}",
                           "jp": "  記録上の最良: 試行 #{a}  refusal(mass) {rs} / refusal(first) {rf} / KL {kl}"},
     "v9_gate_opt1": {"en": "    1 = add trials and continue the search  [default]",
@@ -494,6 +767,17 @@ _CATALOG: dict[str, dict[str, str]] = {
                      "jp": "    4 = 試行を指定して検証なしでモデルを書き出す"},
     "v9_gate_prompt": {"en": "  Choose [1-4, Enter=1]: ",
                        "jp": "  選択 [1-4, Enter=1]: "},
+    # ---------------------------------------------------------------- v10 (v1.4.0) additions
+    "v140_floor_norm": {"en": "[Dynamic-range normalization] Surrogate baseline {b:.3f} / floor {f:.3f} -> usable range {d:.3f}; the refusal penalty in J is now scaled by this range (a no-op model can no longer win J against real ablation candidates)",
+                        "jp": "[可動域正規化] 代理指標の基底 {b:.3f} / 床 {f:.3f} → 可動域 {d:.3f}。Jの拒否罰則をこの可動域で正規化します (無摂動モデルが本物の直交化候補に勝てなくなるため、床が高いモデルでも探索が機能します)"},
+    "v140_resume_recalibrated": {"en": "[Objective update] Checkpoint was written by v1.3.x or earlier - recomputed all recorded trials with the range-normalized objective: floor {f:.3f} / baseline {b:.3f} / effective target {t:.3f}; best re-picked from history (trial #{a}, changed: {c}). The search now continues from a real ablation candidate",
+                                  "jp": "[目的関数更新] チェックポイントは v1.3.x 以前の形式です — 記録済み試行を可動域正規化Jで再計算しました: 床 {f:.3f} / 基底 {b:.3f} / 実効目標 {t:.3f}。bestを履歴から選び直しました (試行 #{a}、変更: {c})。探索は本物の直交化候補から再開します"},
+    "v140_gate_skip": {"en": "  Skipped full-generation verification for {n} candidates (first-token refusal > first-floor {ff} + {g} or mass refusal > mass-floor {fm} + {g}) - they cannot approach the floor anyway",
+                       "jp": "  初頭トークン比が床 {ff}+{g} 超、または質量比が床 {fm}+{g} 超の候補 {n}件は全文生成検証をスキップしました (床に近づき得ないため)"},
+    "v140_verify_cache_reset": {"en": "  Verification cache discarded (refusal detection logic was updated in this version)",
+                                "jp": "  検証結果キャッシュを破棄しました (本バージョンで拒否検出ロジックを更新したため)"},
+    "v150_floor_refit": {"en": "[Floor recalibration from verification] The seed floor {old:.3f} contained residual refusal: full-generation verification of {n} point(s) (true refusal {rmin:.0%}-{rmax:.0%}) gives grammatical floor {new:.3f} -> effective target {t:.3f}. The refusal penalty stays active and the search keeps pushing true refusal down (no extra forward passes)",
+                         "jp": "[検証による床の再較正] シード床 {old:.3f} には残余拒否が含まれていました: 検証実測 {n} 点 (全文生成拒否率 {rmin:.0%}-{rmax:.0%}) から文法床を {new:.3f} と再推定し、実効目標を {t:.3f} に引き下げます。拒否罰則が継続し、探索は真の拒否低減方向へ圧力を受け続けます (追加のフォワードパスなし)"},
     "v9_gate_bad": {"en": "  Enter a number between 1 and 4 (or press Enter for 1).",
                     "jp": "  1〜4の数値を入力してください (Enterで1)。"},
     "v9_gate_trials_header": {"en": "  Top recorded trials (by J):",
@@ -550,6 +834,8 @@ _CATALOG: dict[str, dict[str, str]] = {
                               "jp": "  この試行を採用してモデルを書き出しますか? [y/N]: "},
     "cand_adopted_trial": {"en": "  Adopting trial #{i} (surrogate metrics).",
                            "jp": "  試行 #{i} を採用します (代理指標)。"},
+    "cand_adopted_trial_verified": {"en": "  Adopting trial #{i} (verified by full generation).",
+                                    "jp": "  試行 #{i} を採用します (全文生成検証済み)。"},
     "int4_exec_line": {"en": "  INT4 execution: packed weights are ~1/3.6 of bf16, dequant cache budget {gb:.1f}GB (full materialization would take {need:.1f}GB; grows automatically with free RAM)",
                        "jp": "  INT4実行: 重みはbf16比 約1/3.6。脱量子化キャッシュ予算 {gb:.1f}GB (全展開 {need:.1f}GB・空きRAMに応じて自動拡大)"},
     "base_cont_note": {"en": "{k} tokens x {n} probes",

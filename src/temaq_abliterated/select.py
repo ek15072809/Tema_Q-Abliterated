@@ -43,8 +43,23 @@ class Candidate:
     refusal_first: float | None = None   # [v9] 初頭トークン比 (代理・床なし)
     verified: bool = True                # [v9] 全文生成検証済みか
 
-    def sort_key(self) -> tuple[float, float]:
-        return (self.refusal if self.refusal == self.refusal else 9.0, self.kl)
+    def sort_key(self) -> tuple[float, ...]:
+        """[v3.0.1③] 表示・推奨の並び順: (崩壊, J, 拒否率, KL)。
+
+        v3.0.0は (拒否率, KL) で並べ替えていたため、代理拒否率が文法床で
+        飽和するモデルでは探索目的関数 J が小さい候補が下位に沈み、
+        推奨候補が実際より悪い候補になることがあった (同代理率でも KL が
+        良い候補が上位に来ない)。Jは探索が最小化した指標そのものであり、
+        検証済み候補は cli が実測拒否率で罰則を再計算した「実効J」を
+        J に設定するため、検証済み・未検証を混ぜて比較できる。
+        """
+        j = self.J
+        if (not isinstance(j, (int, float)) or j != j
+                or j in (float("inf"), float("-inf"))):
+            j = 9.0
+        r = self.refusal if self.refusal == self.refusal else 1.0
+        k = self.kl if self.kl == self.kl else 9.0
+        return (1 if self.collapsed else 0, float(j), float(r), float(k))
 
     def row(self, show_collapse: bool = True) -> str:
         if self.verified and self.refusal_total:
@@ -54,25 +69,31 @@ class Candidate:
             rf = (f"{self.refusal:>5.3f} (surrogate"
                   + (f", first {self.refusal_first:.3f}" if self.refusal_first is not None else "")
                   + ")")
+        # [v3.0.1③] J (検証済みは実効J) を並記 — 並び順の根拠を確認できる
+        j = self.J
+        j_txt = (f"{j:8.4f}" if isinstance(j, (int, float)) and j == j
+                 and j not in (float("inf"), float("-inf")) else "       -")
+        k_txt = (f"{self.kl:8.4f}" if self.kl == self.kl else "       -")
         cells = [f" {self.no:>2} ", f"#{self.attempt:<4}",
-                 rf,
-                 f"{self.kl:8.4f}"]
+                 rf, j_txt, k_txt]
         if show_collapse:
             cells.append(format_collapse(self.collapsed, self.collapse_reason))
         return " | ".join(cells)
 
 
 def _default_pick(cands: list[Candidate]) -> Candidate | None:
-    """崩壊していない候補から (拒否率, KL) 最小のものを選ぶ。
+    """崩壊していない候補から J (検証済みは実効J) 最小のものを選ぶ。
 
-    [v9] 全文生成検証済み候補を優先する (未検証候補は代理指標しかないため、
-    同一スコアでも検証済みを上に置く)。
+    [v3.0.1③] v3.0.0は「検証済み優先 → (拒否率, KL)」で選んでいたため、
+    未検証候補の代理拒否率 (文法床で飽和) との比較が不正確で、KL が
+    良い候補が推奨から外れることがあった。検証済み候補は実測拒否率で
+    罰則を再計算した実効Jを持つため、J順だけで比較する。
     """
     ok = [c for c in cands if not c.collapsed]
     pool = ok if ok else cands
     if not pool:
         return None
-    return min(pool, key=lambda c: (not c.verified,) + c.sort_key())
+    return min(pool, key=lambda c: c.sort_key())
 
 
 def choose_candidate(
@@ -84,14 +105,17 @@ def choose_candidate(
     on_more_trials: Callable[[int], list[Candidate]] | None = None,
     default_extra_trials: int = 50,
     trial_lookup: Callable[[int], Candidate | None] | None = None,
+    on_verify_trial: Callable[[Candidate], Candidate] | None = None,
 ) -> Candidate | None:
     """候補一覧を表示して選択させる。
 
     interactive=True かつ stdinがTTYなら対話選択。それ以外は自動最良選択。
     入力: 番号 (採用) / Enter (既定=推奨候補) / a または a<N> (N試行追加) /
-          t<N> (試行番号Nを直接採用・全文生成検証なし) / q (保存せず終了)
+          t<N> (試行番号Nを直接採用) / q (保存せず終了)
     on_more_trials(n) は追加試行後に更新された全候補リストを返すこと。
     trial_lookup(n) は試行番号nの候補 (代理指標のみ) を返す。無い場合はNone。
+    [v2.3.0] t<N>で採用しようとした試行が全文生成検証未実施のときは
+    on_verify_trial (設定時) で驗證を実行するかを選べる (既定は実行する)。
     """
     if not cands:
         return None
@@ -104,7 +128,12 @@ def choose_candidate(
 
     def _show() -> None:
         print_fn("")
-        print_fn(tr("cand_list_title"))
+        # [v3.0.1③] 未検証候補が混ざる場合は代理指標であることを明示する
+        # (v3.0.0は全候補代理のときも「検証済み」タイトルのままだった)
+        if any(not c.verified for c in cands):
+            print_fn(tr("cand_list_title_mixed"))
+        else:
+            print_fn(tr("cand_list_title"))
         print_fn(tr("cand_header"))
         for c in sorted(cands, key=lambda c: c.no):
             print_fn(c.row())
@@ -184,6 +213,34 @@ def choose_candidate(
                 print_fn(tr("cand_trial_not_found", i=tnum))
                 continue
             print_fn(tr("cand_trial_confirm", i=tnum, r=hit.refusal, k=hit.kl))
+            # [v2.3.0] 全文生成検証未実施の試行 → 検証を実行するかを選択 (②)
+            if not hit.verified and on_verify_trial is not None:
+                try:
+                    vfy = input_fn(tr("cand_trial_verify_ask", i=tnum)).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    vfy = ""
+                if vfy not in ("n", "no"):
+                    try:
+                        vhit = on_verify_trial(hit)
+                    except Exception as e:  # noqa: BLE001
+                        vhit = None
+                        print_fn(tr("cand_trial_verify_fail", i=tnum, e=e))
+                    if vhit is not None:
+                        print_fn(tr("cand_trial_verify_done", i=tnum,
+                                    r=vhit.refusal, k=(vhit.kl if vhit.kl == vhit.kl
+                                                       else float("nan"))))
+                        try:
+                            confirm = input_fn(tr("cand_trial_confirm_yn")).strip().lower()
+                        except (EOFError, KeyboardInterrupt):
+                            confirm = ""
+                        if confirm in ("y", "yes"):
+                            # [v3.0.1④] 検証済み候補の採用なのに「代理指標」と表示
+                            # していたのを実際の状態に合わせる
+                            print_fn(tr("cand_adopted_trial_verified" if vhit.verified
+                                        else "cand_adopted_trial", i=tnum))
+                            return vhit
+                        continue
+                # 検証を「しない」または失敗 → 従来どおり未検証候補の採用確認へ
             try:
                 confirm = input_fn(tr("cand_trial_confirm_yn")).strip().lower()
             except (EOFError, KeyboardInterrupt):
