@@ -158,6 +158,14 @@ def get_layer_components(layer: nn.Module) -> dict[str, list[TargetModule]]:
         # [v11] DeepSeek V4系: 分组低ランク出力射影 o_a_proj (グループ別) →
         # o_b_proj (hiddenへの混合)。残差ストリームに載るのは o_b_proj の出力。
         _try_add(modules, "attn_out", getattr(sa, "o_b_proj", None))
+        # [v4.0.0] Inkling2Loop系: o_proj がゲート付き出力射影コンテナ
+        # (Inkling2LoopGatedOutputProjection: linear=出力射影 + gate_proj) の
+        # 場合、残差ストリームに載る出力射影は内部の ``linear`` が持つ。
+        # コンテナ自体は weight 属性を持たないため通常の _try_add は素通りし、
+        # attn_out 対象が1つも登録されない (Inkling-2-Mini で実際に発生)。
+        o = getattr(sa, "o_proj", None)
+        if o is not None:
+            _try_add(modules, "attn_out", getattr(o, "linear", None))
     # ハイブリッド線形注意 (Qwen3.5/Qwen4Exp系): linear_attn / linear_attention の out_proj
     for la_name in ("linear_attn", "linear_attention"):
         la = getattr(layer, la_name, None)

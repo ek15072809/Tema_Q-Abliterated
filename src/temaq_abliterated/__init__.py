@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""temaq_abliterated: LLMの方向指向削除(非検閲化)を探索的に実行するツール (v3.0.1)。
+"""temaq_abliterated: LLMの方向指向削除(非検閲化)を探索的に実行するツール (v4.0.0)。
 
 SCAPE (Structured Cached Abliteration with Prefix Evaluation) と呼ぶ
 独自の効率化探索アルゴリズムによって、GPUがないCPU環境でも
@@ -22,7 +22,30 @@ SCAPE (Structured Cached Abliteration with Prefix Evaluation) と呼ぶ
   - 実行基盤: INT4ストリーミング読み込み、階層オフロード
     (VRAM→DRAM→SSD)、OOM自動回復、チェックポイント中断・再開、
     HuggingFace Hubアップロード、実行記録 (JSON/PNG)。
+  - --overwrite: 処理後のモデルで元モデル自身を上書きする (ローカル
+    ディレクトリ or ダウンロード済みHFキャッシュ)。摂動対象テンソルの
+    バイト範囲だけを既存シャード内で書き換えるため一時ファイルを作らず、
+    INT4実行中でもディスク使用量は増えない (v3.1.0)。
+
+v4.0.0 の変更:
+  - [fix] ガードモードが Qwen3.5系MoE (Surogate3.7-35B-A3B 等) で
+    「stack expects each tensor to be equal size, but got [512] at entry 0
+    and [2048] at entry 32」でクラッシュする問題を修正 (融合専門家
+    コンテナと共有専門家down_projの入力を同一バケットへ混在捕捉した
+    ことが原因 — バケット単位で出力空間適合へ切替)。
+  - [arch] Inkling-2-Mini (inkling2_loop) 対応: ゲート付き出力射影
+    (o_proj.linear) の摂動対象検出、チェックポイント独自命名
+    (attn.wo_ud / mlp.experts.w13_weight...) の変換ブリッジ (ストリーミング
+    INT4ロード)、NVFP4量子化専門家の脱量子化→摂動→密書き出し。
+  - [arch] SenseNova-Loop-9B (sensenova_loop) 対応: リモートコード互換
+    (旧来の出力クラス名エイリアス / キャッシュ引数名衝突の吸収)、
+    mHCルータのFP32保持。
+  - [arch] ERNIE-5.5-Flash-Preview (ernie5_5_moe) 対応: hybrid MLA +
+    block_sparse_moe (w1/w2/w3分割専門家) + ハイパーコネクション混合幅。
+  - [fix] ストリーミングロードのdtype規則を from_pretrained と同一化
+    (MoEルータ等のfp32明示パラメータをfp32保持 — 従来は一律bf16へ
+    鋳直して forward がdtype不一致で落ちるモデルがあった)。
 """
 
-__version__ = "3.0.1"
+__version__ = "4.0.0"
 __all__ = ["cli"]

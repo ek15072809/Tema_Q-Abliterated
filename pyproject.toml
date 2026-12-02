@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "temaq-abliterated"
-version = "3.0.1"
-description = "Exploratory weight-uncensoring tool for LLMs (SCAPE algorithm: floor-calibrated surrogate objective, structured seed-grid initialization, rank-1 hook application, multi-boundary prefix cache, INT4 streaming with tiered VRAM-DRAM-SSD offload, first-token verification gate with user confirmation, checkpoint resume, LoRA adapter export, direct card-driven apply, HuggingFace Hub upload, and a guard mode (--guard) that replaces the rank-1 directional operation with a multi-direction weight-redirection fit for models whose refusal is spread across multiple internal directions)."
+version = "4.0.0"
+description = "An automated LLM abliteration tool powered by SCAPE (Structured Cached Abliteration with Prefix Evaluation), featuring CPU-only optimization (of course with GPU), fast surrogate-based candidate evaluation, multi-direction guard mode, and quality-preserving parameter search."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "ek15072809" }]

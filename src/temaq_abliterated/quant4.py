@@ -792,19 +792,33 @@ class PackedInt4Linear(nn.Module):
 
 
 @contextlib.contextmanager
-def _params_on_meta():
+def _params_on_meta(default_dtype: torch.dtype | None = None):
     """構築時にパラメータだけをmetaデバイスへ載せるコンテキスト。
 
     バッファ (RoPEのinv_freqなど) は実CPUテンソルとして作られるため、
     チェックポイントに存在しない非永続バッファも正しい値を持つ。
     これはストリーミングロード (モデル全体を一度にメモリへ展開しない) の要。
+
+    [v4.0.0] default_dtype を指定すると構築中のtorch既定dtypeをそれへ
+    切り替える (transformersの from_pretrained(dtype=...) と同じ構築条件)。
+    これにより「既定dtypeで作られるパラメータ」は default_dtype (通常
+    bf16) になり、「__init__で明示的に dtype=torch.float32 を指定された
+    パラメータ」(Inkling2Loop系のルータ重み / 畳み込み / メッセージゲート、
+    SenseNovaのmHCルータ等) はfp32のまま保たれる。
+    メタテンソルも元パラメータのdtypeを保存する (従来はtorch既定のfp32に
+    置き換えていたため、_set_tensorでの鋳直しが「全パラメータ一律」に
+    なっていた)。
     """
     orig = nn.Module.register_parameter
+    orig_dtype = torch.get_default_dtype()
+    if default_dtype is not None and default_dtype != orig_dtype:
+        torch.set_default_dtype(default_dtype)
 
     def _register(self: nn.Module, name: str, param: nn.Parameter | None) -> None:
         if param is not None and not param.is_meta:
-            param = nn.Parameter(torch.empty(param.shape, device="meta"),
-                                 requires_grad=param.requires_grad)
+            param = nn.Parameter(
+                torch.empty(param.shape, device="meta", dtype=param.dtype),
+                requires_grad=param.requires_grad)
         orig(self, name, param)
 
     nn.Module.register_parameter = _register  # type: ignore[method-assign]
@@ -812,6 +826,8 @@ def _params_on_meta():
         yield
     finally:
         nn.Module.register_parameter = orig  # type: ignore[method-assign]
+        if default_dtype is not None and default_dtype != orig_dtype:
+            torch.set_default_dtype(orig_dtype)
 
 
 def _set_tensor(model: nn.Module, key: str, value: torch.Tensor, device: str,
@@ -821,11 +837,17 @@ def _set_tensor(model: nn.Module, key: str, value: torch.Tensor, device: str,
     対応するモジュールが存在しないキー (MTP層など未使用モジュール) は
     何もせず無視する。metaパラメータ/バッファは実デバイスへ割り当て直す。
 
-    [v7] dtypeを指定するとParameterをそのdtypeへ鋳直す。ストリーミング
-    ロードの骨組み (from_config) はtorch既定のfp32で構築されるため、
-    指定しないと評価モデル全体がfp32で動いてしまい (計算量・メモリ2倍、
-    脱量子化キャッシュ必要量も2倍でLRUスラッシング)、bf16比で大幅に
-    遅くなる。チェックポイントの実dtype (多くはbf16) と揃えるのが正しい。
+    [v4.0.0] Parameterは「骨組み構築時に決まった自身のdtype」へ鋳直す
+    (from_pretrained と同一の規則)。ストリーミングロードの骨組みは
+    _params_on_meta(default_dtype=評価dtype) で構築されるため:
+      - 既定dtypeで作られたパラメータ → 評価dtype (通常bf16, 高速)
+      - __init__でfp32を明示したパラメータ (MoEルータ重み・mHCルータ等) → fp32
+    (v3までは dtype 引数で一律bf16へ鋳直していたため、fp32必須のルータ
+    重みまでbf16に落ちて forward が dtype 不一致でクラッシュするモデルが
+    あった — Inkling2Loop系の SoftmaxTopKRouter が該当)
+    dtype 引数は評価dtypeの既定値としてのみ使う (骨組みが旧来の
+    fp32既定で構築された場合の互換)。パラメータ自身のdtypeが既に具体値を
+    持つ場合はそちらが優先される。
     """
     parts = key.split(".")
     parent: nn.Module | None = model
@@ -844,7 +866,13 @@ def _set_tensor(model: nn.Module, key: str, value: torch.Tensor, device: str,
     leaf = parts[-1]
     cur = getattr(parent, leaf, None)
     if isinstance(cur, torch.nn.Parameter):
-        tgt = dtype or cur.dtype
+        # [v4.0.0] 骨組み構築時に定まったパラメータ自身のdtypeへ鋳直す
+        # (from_pretrained と同一の規則 — fp32明示パラメータはfp32保持)。
+        # 骨組みは _params_on_meta(default_dtype=評価dtype) で構築されるため
+        # 「既定dtypeのパラメータ」は評価dtype (通常bf16)、「明示fp32の
+        # パラメータ」はfp32になる。dtype 引数は互換用に残すが使わない
+        # (内部呼び出し側はすべて default_dtype 指定構築に更新済み)。
+        tgt = cur.dtype
         # [v7] .clone()で独立コピーにする: safetensorsのget_tensorはmmapビューを
         # 返すことがあり、そのまま重みにすると「ファイルページキャッシュが
         # プロセスのメモリ上限 (cgroup) に加算され続ける」状態になる

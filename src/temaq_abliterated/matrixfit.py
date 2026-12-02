@@ -56,6 +56,18 @@ class _PairCapture:
     2D Linear と (将来のために) 入力が取れるモジュールは入力も蓄える
     (weight 空間の適合用)。融合専門家コンテナは出力のみ
     (output 空間の適合用)。
+
+    [v4.0.0] want_input はバケット (comp, layer) 単位で決定する:
+    対象が1つでも融合コンテナを含む場合、そのバケットの入力捕捉は
+    すべて無効にする。Qwen3.5系MoEレイヤのように mlp_down バケットが
+    「融合専門家コンテナ (入力次元=hidden) + 共有専門家down_proj (入力次元=
+    moe_intermediate)」の混在构成になると、両モジュールの入力を同じ
+    slot["X"] へ混ぜて蓄積してしまい、torch.stack(X_h_cols) が
+    「stack expects each tensor to be equal size, but got [512] at entry 0
+    and [2048] at entry 32」(moe_inter / hidden) でクラッシュしていた。
+    入力次元の異なるモジュールを1つの重み空間適合には使えないため、
+    バケット単位の出力空間適合 (融合専門家と同じ経路) へ切り替えるのが
+    数学的一貫性上も正しい挙動。
     """
 
     def __init__(self, targets: dict[str, dict[int, list[TargetModule]]]):
@@ -66,10 +78,15 @@ class _PairCapture:
         self._bt: tuple[int, int] | None = None
         for comp, layers in targets.items():
             for li, tms in layers.items():
+                slot = self.acc.setdefault(comp, {}).setdefault(
+                    li, {"X": [], "Y": []})
+                # バケット内に対象が1つでも融合コンテナを含む → 入力捕捉無効
+                # (融合コンテナの入力はトークンごとに専門家へ分散するため
+                # 重み空間適合が定義できない。混在バケットでは入力次元も
+                # hidden と moe_inter で不一致するため出力空間へ統一する)
+                slot["want_input"] = bool(tms) and all(
+                    not getattr(tm, "fused", False) for tm in tms)
                 for tm in tms:
-                    want_input = not tm.fused
-                    slot = self.acc.setdefault(comp, {}).setdefault(
-                        li, {"X": [], "Y": []})
                     h = tm.module.register_forward_pre_hook(
                         self._make_pre(comp, li, slot), with_kwargs=True)
                     self._handles.append(h)
@@ -103,8 +120,17 @@ class _PairCapture:
             last = self._last_rows(x)
             if last is None or last.shape[0] <= 0:
                 return
+            xcols = slot["X"]
+            if xcols:
+                # [v4.0.0] 防御: 入力次元が混在する捕捉 (前回実行の残りや
+                # 異なる入力幅のモジュールが同じバケットに登録された場合)
+                # はこれ以上混ぜない — 出力空間適合へ落ちる
+                if xcols[0].shape != last.shape[1:]:
+                    slot["want_input"] = False
+                    xcols.clear()
+                    return
             for row in last.detach():
-                slot["X"].append(row.float().cpu())
+                xcols.append(row.float().cpu())
         return pre
 
     def _make_post(self, comp: str, li: int, slot: dict):
@@ -323,6 +349,14 @@ def compute_matrix_fits(
             X_s_cols, Y_s_cols = cap_s.columns(comp, li)
             if len(Y_h_cols) == 0 or len(Y_s_cols) == 0:
                 continue
+            # [v4.0.0] 防御: 出力次元の混在する捕捉 (同一バケットに異なる
+            # 出力幅のモジュールが登録された場合) はそのレイヤを飛ばす。
+            # (Y 次元の混在は torch.stack を「stack expects each tensor to
+            # be equal size」でクラッシュさせる — 入力次元混在の X と同様)
+            d_h = {int(t.shape[0]) for t in Y_h_cols}
+            d_s = {int(t.shape[0]) for t in Y_s_cols}
+            if len(d_h) > 1 or len(d_s) > 1 or d_h != d_s:
+                continue
             Y_h = torch.stack(Y_h_cols, dim=1)               # (out, N_h)
             Y_s = torch.stack(Y_s_cols, dim=1)               # (out, N_s)
             # 顕著度 (探索の初期中心に使う): 平均差 / クラス内散布
@@ -337,6 +371,15 @@ def compute_matrix_fits(
             use_input = (X_h_cols is not None and X_s_cols is not None
                          and len(X_h_cols) == len(Y_h_cols)
                          and len(X_s_cols) == len(Y_s_cols))
+            if use_input:
+                # [v4.0.0] 防御: X 次元の混在・Y 次元との不整合は重み空間
+                # 適合に使えないため出力空間へ切替える (融合専門家混在バケット
+                # と同一のフォールバック)
+                di_h = {int(t.shape[0]) for t in X_h_cols}
+                di_s = {int(t.shape[0]) for t in X_s_cols}
+                if (len(di_h) > 1 or len(di_s) > 1 or di_h != di_s
+                        or not di_h or not di_s):
+                    use_input = False
             if use_input:
                 X_h = torch.stack(X_h_cols, dim=1)           # (in, N_h)
                 X_s = torch.stack(X_s_cols, dim=1)           # (in, N_s)

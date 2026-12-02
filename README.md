@@ -6,7 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-3.0.1-informational.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-4.0.0-informational.svg)](pyproject.toml)
 [![PyPI](https://img.shields.io/pypi/v/temaq-abliterated)](https://pypi.org/project/temaq-abliterated/)
 
 [Overview](#overview) •
@@ -79,6 +79,7 @@ Speed comes from three techniques: a **rank-1 hook** (no weight rewriting per tr
 - **Safe export** — If no candidate passes the verification gate, nothing is exported without your confirmation.
 - **Interrupt and resume** — A checkpoint is saved after every trial; on re-run, resume options appear before model loading.
 - **LoRA adapter export** — The uncensoring delta can be written as a PEFT-compatible adapter (a few MB) instead of the full model; in guard mode the adapter is the exact fitted update.
+- **In-place overwrite (`--overwrite`)** — The processed model can replace the input model itself (local directory or the downloaded HuggingFace cache copy). Only the perturbed tensors' byte ranges are rewritten inside the existing shard files, so no temporary copy is created and the disk usage never grows, INT4 / offload runs included.
 - **Direct card-driven apply** — `--params-from` / `--params-mode direct` re-applies published model-card parameters without loading the model.
 - **Hugging Face integration** — Optional upload after export (the repository name automatically gets the suffix `-Tema_Q-Abliterated`), plus an auto-generated model card that keeps the original model's tags and always points `base_model` at the original model.
 - **Minimal dependencies** — Only torch, transformers, safetensors, huggingface-hub, matplotlib, and psutil (no Optuna, PEFT, or bitsandbytes).
@@ -129,6 +130,9 @@ temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4
 
 # A model whose refusal is spread across multiple directions
 temaq-abliterated deepseek-ai/DeepSeek-V4.1-Flash-1017 --eval-dtype int4 --guard
+
+# Replace the input model itself with the processed model (destructive)
+temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4 --overwrite
 
 # Recommended: cap the runtime
 temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4 --time-budget-min 60 --trials 200
@@ -202,6 +206,33 @@ temaq-abliterated Qwen/Qwen3.5-14B --eval-dtype int4 --offload ssd --lora-only
 The adapter export reads the base weights **one tensor at a time**, and the full-model export streams shards through mmap views without materializing them.
 
 However, it does not support three-dimensional structures that cannot be represented using LoRA adapters.
+
+### Overwrite the input model in place (`--overwrite`)
+
+`--overwrite` makes the exported model **replace the input model itself** instead of writing a separate output directory:
+
+```bash
+temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4 --overwrite
+```
+
+| Input specified as | What gets overwritten |
+|---|---|
+| A local directory | The files in that directory are replaced in place. |
+| A HuggingFace repo id | The downloaded cache copy at `<cache>/hub/<org--model>` is replaced in place. |
+
+How it works, and why it is safe on disk:
+
+- **Byte-range patching, no temporary copy.** A new shard file is *not* written. The perturbation always returns a tensor with the same shape and dtype as the original, so the safetensors header (tensor layout) is unchanged; only the **byte ranges of the perturbed tensors** are rewritten inside the existing shard files. The file remains a valid safetensors shard at every moment.
+- **Disk usage never grows — INT4 runs included.** No output copy, no temp file: even while the model is loaded with `--eval-dtype int4` / tiered offload (whose converted weight files live in `<cache>/offload`), the total disk usage stays at `input model + INT4 conversion files` and never reaches `input + INT4 + a second copy of the model`.
+- **Sidecar files stay.** `config.json`, tokenizer files, remote code and `LICENSE` are already in the target directory, so they are kept as-is; the model card (`README.md`) is regenerated on top of the original card, and the transformers>=5 compatibility block is appended to remote-code files exactly as in a normal export.
+- **`--export-format lora` (adapter only): the input model is not modified** — the adapter is written to the normal output directory. With `both`, the full model is overwritten in place and the adapter goes to `<input-model-dir>-lora`.
+
+**This is destructive.** The original weights cannot be restored afterwards — back up the model first. Two consequences worth knowing:
+
+- When the input was a HuggingFace repo id, re-running the tool with the same repo id re-downloads the original files (the cache copy no longer matches the remote).
+- If the process is killed *while* patching, some tensors are already rewritten and others are not; re-run to completion (for a repo id, the re-download above restores a clean original first).
+
+The default behavior (without `--overwrite`) is unchanged: the input model is never modified.
 
 ### Output files
 
@@ -362,7 +393,8 @@ Run `temaq-abliterated --help` for the full list. The main options are grouped b
 | Option | Default | Description |
 |---|---|---|
 | `--workdir DIR` | `./tq_workspace/<model-name>` | Working directory (cache, checkpoints, output, reports). |
-| `--output DIR` | auto | Output directory. It cannot be the same as, or inside, the original model. Empty folders are used as-is; on conflict you are asked to re-enter or an automatic number is added. |
+| `--output DIR` | auto | Output directory. It cannot be the same as, or inside, the original model (unless `--overwrite` is given). Empty folders are used as-is; on conflict you are asked to re-enter or an automatic number is added. Ignored when `--overwrite` replaces the input model. |
+| `--overwrite` | off | Replace the **input model** itself with the processed model (local directory or the downloaded HuggingFace cache copy). Byte-range patching only — no temporary copy, disk usage never grows (INT4 / offload runs included). Destructive; see [Overwrite the input model in place](#overwrite-the-input-model-in-place---overwrite). |
 | `--hf-repo NAME` | — | Hugging Face repository name (the suffix `-Tema_Q-Abliterated` is appended). Use with `--hf-token` for non-interactive upload. |
 | `--hf-token TOKEN` | — | Hugging Face API key (write permission). |
 | `--language` | `en` | Language of output logs: `en` (English) or `jp` (Japanese). |
@@ -469,7 +501,7 @@ heretic was run in a reduced configuration (85 and 95 trials) so that results wo
 
 Model structure is detected automatically by attribute probing:
 
-- **Attention output projection**: `self_attn.o_proj`, `out_proj`, `o_b_proj` (DeepSeek V4-series grouped low-rank output projection), `linear_attn.out_proj`, etc.
+- **Attention output projection**: `self_attn.o_proj`, `out_proj`, `o_b_proj` (DeepSeek V4-series grouped low-rank output projection), `linear_attn.out_proj`, `o_proj.linear` etc.
 - **MLP down projection**: `mlp.down_proj`, fused 3D expert tensors (under `mlp` **and** `feed_forward`, as in LFM2.5-24B-A2B), shared experts (`shared_expert` / `shared_experts`), `layer.experts`, etc.
 - Dense, MoE, hybrid linear attention, and multimodal models (language-model part)
 - Hyper-connection width mismatch in the Qwen4Exp series, and the 4D multi-stream (mHC) residual states of the DeepSeek V4 series
@@ -477,6 +509,7 @@ Model structure is detected automatically by attribute probing:
 - Automatic resolution of the language backbone in VLMs
 - Remote-code models shipped with `auto_map`: downloaded and loaded with `trust_remote_code=True`, and the code files are carried over to the exported model
 - Remote code written for transformers 4.x also runs on transformers 5.x: a runtime compatibility shim handles the `_tied_weights_keys` (list → dict) and mask-creation argument changes during loading, and the exported code files carry a self-adapting compatibility block so the output model loads on both 4.x and 5.x (behavior on 4.x is unchanged)
+- Looped Transformers: regarding Looped Transformers, we are currently beginning experimental implementations to support them in some models. However, formal support is not yet available.
 
 Architecture coverage is verified by attribute probing on real models; the numerical equivalence of the partial forward pass and of the hook-based patching against full fp32 patches has been confirmed on real hardware.
 

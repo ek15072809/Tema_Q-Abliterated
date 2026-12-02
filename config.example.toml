@@ -1,4 +1,4 @@
-# temaq-abliterated example settings file (v3.0.1)
+# temaq-abliterated example settings file (v4.0.0)
 # Copy this file to config.toml and run:
 # temaq-abliterated Qwen/Qwen3.5-4B --config config.toml
 # Explicit CLI flags always take precedence over this file.
@@ -86,6 +86,18 @@ probe_hardening = true    # drop harmful probes the baseline model does not refu
 #                           # in guard mode it is the fitted update itself)
 # prompt_test = false      # after export, interactively type prompts and check the
 #                           # generated outputs of the uncensored model by eye
+
+# Replace the input model itself with the processed model (--overwrite).
+# Destructive: back up the model first (the original weights cannot be restored).
+#   local directory input -> the files in that directory are overwritten in place
+#   HuggingFace repo id    -> the downloaded cache copy (<cache>/hub/<repo>) is
+#                             overwritten in place; re-running with the same repo
+#                             id re-downloads the original files
+# Only the perturbed tensors' byte ranges are rewritten inside the existing
+# shard files (no new shard files, no temporary copy), so the disk usage never
+# exceeds input model + INT4 conversion files, INT4 / offload runs included.
+# With export_format = "lora" (adapter only) the input model is NOT modified.
+# overwrite = false
 
 # External model card parameters (--params-from, mode "direct").
 #   "focus"  = narrow the search around the loaded parameters (default)

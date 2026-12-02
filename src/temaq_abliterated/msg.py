@@ -486,6 +486,11 @@ _CATALOG: dict[str, dict[str, str]] = {
     "export_done": {"en": "  Export complete: {dir}", "jp": "  出力完了: {dir}"},
     "export_shard": {"en": "    Written: {f}{extra}", "jp": "    書き出し: {f}{extra}"},
     "export_changed": {"en": " (perturbed {n} tensors)", "jp": " (摂動適用 {n}テナソル)"},
+    "export_quant_skip": {
+        "en": "  [note] {n} quantized expert tensor(s) could not be densified/dequantized; "
+              "they were copied unchanged (the expert weights are left unperturbed rather than corrupted)",
+        "jp": "  [注意] {n}件の量子化専門家テンソルは脱量子化できなかったため元のまま転写しました"
+              " (破壊を避けるため摂動を適用せず維持)"},
     "export_sidecar": {"en": "    Copied {n} sidecar files", "jp": "    サイドカーファイル {n}件をコピーしました"},
     "export_py_compat": {
         "en": "    Appended transformers>=5 compatibility block to {n} remote-code file(s)",
@@ -508,6 +513,39 @@ _CATALOG: dict[str, dict[str, str]] = {
                           "jp": "  非対話実行のため、代替ディレクトリ {d} に出力します。"},
     "export_skipped": {"en": "  Export skipped. The search/verification results are kept in the report.",
                        "jp": "  出力をスキップしました。探索・検証結果はレポートに保存されています。"},
+
+    # ---------------------------------------------------------------- [v3.1.0] --overwrite (元モデルの上書き)
+    "overwrite_notice": {
+        "en": ("  [--overwrite] The input model below will be REPLACED in place with the "
+               "processed model (destructive: the original weights cannot be restored; "
+               "back up the model first). Only the perturbed tensors' byte ranges are "
+               "rewritten inside the existing shard files, so no temporary copy is "
+               "created and the disk usage never grows, INT4/offload runs included.\n"
+               "  Target: {dir}\n"
+               "  HuggingFace repo id input: the downloaded cache copy is overwritten; "
+               "re-running with the same repo id re-downloads the original files."),
+        "jp": ("  [--overwrite] 以下の入力モデルを処理後のモデルでそのまま上書きします "
+               "(破壊的処理: 元の重みには戻せません。事前にバックアップしてください)。"
+               "摂動対象テンソルのバイト範囲だけを既存シャード内で書き換えるため、"
+               "一時ファイルは作られず、INT4評価・オフロード実行中でもディスク使用量は"
+               "増えません。\n"
+               "  上書き先: {dir}\n"
+               "  HuggingFaceリポジトリID指定の場合はダウンロード済みキャッシュが上書きされます "
+               "(同じIDで再実行すると元のファイルが再ダウンロードされます)。")},
+    "overwrite_output_ignored": {
+        "en": "  --output is ignored because --overwrite replaces the input model directory itself.",
+        "jp": "  --overwrite が入力モデルディレクトリ自体を置き換えるため、--output は無視されます。"},
+    "overwrite_lora_only": {
+        "en": "  --overwrite applies to the full-model export; with --export-format lora the "
+              "adapter is written to the normal output directory and the input model is not modified.",
+        "jp": "  --overwrite はFullモデル書き出し時の機能です。--export-format lora では"
+              "アダプターは通常の出力先へ書き出され、入力モデルは変更されません。"},
+    "overwrite_sidecar_kept": {
+        "en": "    Sidecar files (config / tokenizer / remote code) are already in place and kept as-is.",
+        "jp": "    サイドカーファイル (config / トークナイザ / リモートコード) は同じ場所に既にあるためそのまま利用します。"},
+    "overwrite_not_writable": {
+        "en": "Cannot open shard {f} for in-place writing ({msg}). The input model directory needs write permission for --overwrite.",
+        "jp": "シャード {f} を上書き用に開けません ({msg})。--overwrite には入力モデルディレクトリへの書き込み権限が必要です。"},
 
     # ---------------------------------------------------------------- [HuggingFace upload]
     "hf_ask": {"en": "\nUpload the exported model to the HuggingFace Hub? [y/N]: ",

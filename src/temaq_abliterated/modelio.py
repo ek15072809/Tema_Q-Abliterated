@@ -2,6 +2,10 @@
 """モデル入出力: ローカルディレクトリ/HuggingFace両対応の読み込みと、
 safetensors直接ストリーミング書き出し (条件⑤⑳: 元モデルは絶対に上書きしない)。
 
+[v3.1.0] ただし --overwrite 指定時 (明示的なオプトイン) のみ、摂動対象
+テンソルのバイト範囲を元シャード内で直接書き換えて入力モデルを処理後の
+モデルに上書きする (_export_model_inplace / _patch_shard_inplace)。
+
 v3: トークナイザ読み込み時の transformers 警告「incorrect regex ... fix_mistral_regex=True」に対応。
 ローカルの config.json に transformers_version がないと Mistral 以外のモデル
 (Qwen等) でも誤検知される。fix_mistral_regex=True で「修正」するとプリトークナイザに
@@ -20,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 from pathlib import Path
 from typing import Any
@@ -193,7 +198,137 @@ def _apply_remote_code_compat(model_dir: Path):
                     setattr(module, fname, _make_mask_compat_wrapper(fn))
     except Exception:
         pass
+
+    # (3) [v4.0.0] リモートコードが参照する旧来の出力クラス名の互換。
+    # リモートコードが別バージョンのtransformers向けに書かれていると、
+    # ``from transformers.models.X import modeling_X as hf`` の名前空間上で
+    # 旧来の ``<Arch>ModelOutputWithPast`` 等を参照して
+    # AttributeError になる (SenseNova-Loop-9B の modeling_sensenova_loop.py
+    # が hf.Qwen3_5ModelOutputWithPast を参照して実際に発生)。
+    # リファレンスを走査し、ホスト側モジュールに存在しない出力クラス名には
+    # 現在の等価クラス ( BaseModelOutputWithPast 等) をエイリアス挿入する。
+    try:
+        _patch_legacy_output_aliases(model_cls)
+    except Exception:
+        pass
+
+    # (4) [v4.0.0] 旧引数名キャッシュ (past_key_values) と新引数名 ``cache``
+    # の衝突互換。旧バージョン向けのリモートコードが forward で
+    # ``past_key_values=...`` を明示渡しすると、現在のtransformersは親クラス
+    # から ``cache=...`` (新名) を **kwargs へ混入してくる。子モジュールの
+    # deprecate シムは「新名 cache を優先」するため明示渡しした古い名前の
+    # ラッパ (Loop/MHC の _VisitCache 等) が無視され、同一物理レイヤの
+    # 複数訪問が同一KVスロットへ二重に追記されて
+    # 「The size of tensor a (222) must match the size of tensor b (111)」
+    # でクラッシュする (SenseNova-Loop-9B で実際に発生)。
+    # リモートコード内の「past_key_values を明示引数に持ち **kwargs も受け
+    # 取る」forward をラップし、kwargs 内のキャッシュ系キーを除去する
+    # (当該 forward は自分でキャッシュを管理するため安全)。
+    try:
+        _patch_remote_cache_kwarg_collision(model_cls)
+    except Exception:
+        pass
     return model_cls
+
+
+def _patch_remote_cache_kwarg_collision(model_cls) -> int:
+    """リモートコードの forward 群から kwargs 経由の cache 系キー衝突を除去する。"""
+    import inspect as _inspect
+
+    module = sys.modules.get(model_cls.__module__)
+    if module is None:
+        return 0
+    from torch import nn as _nn
+
+    n_patched = 0
+    for name in list(vars(module)):
+        obj = getattr(module, name, None)
+        if not (isinstance(obj, type) and issubclass(obj, _nn.Module)):
+            continue
+        fwd = getattr(obj, "forward", None)
+        if not callable(fwd) or getattr(fwd, "_tqa_cache_pop", False):
+            continue
+        try:
+            sig = _inspect.signature(fwd)
+        except (TypeError, ValueError):
+            continue
+        params = list(sig.parameters.values())
+        has_pkv = any(p.name == "past_key_values" for p in params)
+        has_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params)
+        if not (has_pkv and has_var_kw):
+            continue
+
+        def _wrap(fwd=fwd, named=frozenset(sig.parameters)):
+            def forward(self, *args, **kwargs):
+                # 衝突するのは「呼び出し側が **kwargs 経由で混入してくる名前」だけ。
+                # 元のforwardが名前付き引数 (cache= 等) として受け取るものは
+                # そのまま透過する (strippingすると正常なキャッシュ経路を壊す)。
+                for k in ("cache", "cache_params", "past_key_values"):
+                    if k in kwargs and k not in named:
+                        kwargs.pop(k, None)
+                return fwd(self, *args, **kwargs)
+            forward._tqa_cache_pop = True
+            forward.__name__ = getattr(fwd, "__name__", "forward")
+            forward.__doc__ = getattr(fwd, "__doc__", None)
+            return forward
+        obj.forward = _wrap()
+        n_patched += 1
+    return n_patched
+
+
+#: 旧来の接尾辞 → 現在の等価出力クラス名 (ホストモジュールから解決する)
+_LEGACY_OUTPUT_SUFFIXES: list[tuple[str, str]] = [
+    ("BaseModelOutputWithPooling", "BaseModelOutputWithPooling"),
+    ("SequenceClassifierOutputWithPast", "SequenceClassifierOutputWithPast"),
+    ("CausalLMOutputWithPast", "CausalLMOutputWithPast"),
+    ("ModelOutputWithPast", "BaseModelOutputWithPast"),
+    ("ModelOutput", "ModelOutput"),
+]
+
+
+def _patch_legacy_output_aliases(model_cls) -> None:
+    """リモートコード内の ``<alias>.<Name>`` 参照のうち、ホストモジュールに
+    存在しない出力クラス名に等価クラスのエイリアスを設定する。
+    """
+    import inspect as _inspect
+    import importlib as _importlib
+    import re as _re
+
+    module = sys.modules.get(model_cls.__module__)
+    if module is None:
+        return
+    try:
+        path = _inspect.getsourcefile(module)
+        if path is None:
+            return
+        with open(path, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except Exception:
+        return
+
+    # ``from transformers.models.x[.y] import modeling_z as <alias>`` を列挙
+    hosts: list[tuple[str, Any]] = []
+    for m in _re.finditer(
+            r"from\s+(transformers[\w\.]*)\s+import\s+([\w\.]+)\s+as\s+(\w+)", src):
+        host_path, leaf, alias = m.group(1), m.group(2), m.group(3)
+        try:
+            host = _importlib.import_module(f"{host_path}.{leaf}"
+                                             if not host_path.endswith(leaf) else host_path)
+        except Exception:
+            continue
+        hosts.append((alias, host))
+
+    for alias, host in hosts:
+        refs = set(_re.findall(rf"\b{alias}\.(\w+)", src))
+        for ref in refs:
+            if hasattr(host, ref):
+                continue   # 現在のバージョンに存在する (互換不要)
+            for suffix, target in _LEGACY_OUTPUT_SUFFIXES:
+                if ref.endswith(suffix):
+                    tgt = getattr(host, target, None)
+                    if tgt is not None:
+                        setattr(host, ref, tgt)
+                    break
 
 
 # ---------------------------------------------------------------- トークナイザ (v3)
@@ -638,7 +773,11 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
 
     # --- 1) 骨組みをメタパラメータで構築 (バッファは実テンソル) ---
-    with _params_on_meta():
+    # [v4.0.0] default_dtype=tgt_dtype: from_pretrained(dtype=...) と同じ
+    # 構築条件にする (既定dtypeパラメータ→評価dtype / 明示fp32パラメータ
+    # (MoEルータ等) → fp32保持)。これによりfp32必須モジュールのforwardが
+    # dtype不一致で落ちない (Inkling2Loop系の SoftmaxTopKRouter 等)。
+    with _params_on_meta(default_dtype=tgt_dtype):
         try:
             model = auto_cls.from_config(cfg, trust_remote_code=trust_rc)
         except Exception:
@@ -913,7 +1052,34 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
             except Exception:
                 pass
 
-    def _try_fused_experts_packed(fh, key: str) -> bool:
+    def _flush_fused_packed(mod, holder, stash: dict, name: str) -> bool:
+        """[v4.0.0] gate_up/down両方のパック済みstashから PackedInt4FusedExperts
+        を構築して置換する (シャード直接読みと変換済みテンソル経路の共用)。
+        """
+        nonlocal n_swap, swapped_bytes
+        try:
+            from .quant4 import PackedInt4FusedExperts
+            gp, gs, gg, gpad = stash["packed"]["gate_up_proj"]
+            dp, ds, dg, dpad = stash["packed"]["down_proj"]
+            gu_out, gu_in = stash["dims"]["gate_up_proj"]
+            dn_out, dn_in = stash["dims"]["down_proj"]
+            new_mod = PackedInt4FusedExperts.from_packed(
+                gp, gs, gg, gpad, gu_out, gu_in,
+                dp, ds, dg, dpad, dn_out, dn_in,
+                mod.num_experts, mod.act_fn, device=tgt_device)
+            setattr(holder, name, new_mod)
+            n_swap += 1
+            swapped_bytes += new_mod.memory_bytes()
+            _place_int4_now(new_mod)
+            pending.pop(id(mod), None)
+            return True
+        except Exception:
+            # 構築失敗: 脱量子化して生割当て (meta残しを防ぐ)
+            pending.pop(id(mod), None)
+            _fused_packed_fallback(stash)
+            return False
+
+    def _try_fused_experts_packed(fh, key: str, walk_key: str | None = None) -> bool:
         """[v13] 融合3D形式の専門家テンソルをシャードから直接INT4パックする。
 
         従来は1つ目のテンソル (gate_up_proj: レイヤの専門家重みの半分) を
@@ -921,9 +1087,12 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         (Qwen3.5-35B-A3Bでは全レイヤ分で数十GBに達するレイアウトもあり得る)
         ため、読んだ時点で即座にパックして縮小する。摂動対象 (keep) と
         INT4以外のロードは従来どおり生割当て (bf16) に戻す。
+
+        [v4.0.0] walk_key: モデル木側の名前 (鍵名変換ブリッジ適用後)。
+        key はシャード上の読み取りに使う元の名前。
         """
         nonlocal n_swap, swapped_bytes
-        parts = key.split(".")
+        parts = (walk_key or key).split(".")
         if quant != "int4" or len(parts) < 3:
             return False
         if parts[-1] not in ("gate_up_proj", "down_proj"):
@@ -949,27 +1118,7 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         stash["orig_keys"][which] = key
         if len(stash["packed"]) < 2:
             return True   # 1つ目: パック済みで保持 (bf16の1/4以下のサイズ)
-        try:
-            from .quant4 import PackedInt4FusedExperts
-            gp, gs, gg, gpad = stash["packed"]["gate_up_proj"]
-            dp, ds, dg, dpad = stash["packed"]["down_proj"]
-            gu_out, gu_in = stash["dims"]["gate_up_proj"]
-            dn_out, dn_in = stash["dims"]["down_proj"]
-            new_mod = PackedInt4FusedExperts.from_packed(
-                gp, gs, gg, gpad, gu_out, gu_in,
-                dp, ds, dg, dpad, dn_out, dn_in,
-                mod.num_experts, mod.act_fn, device=tgt_device)
-            setattr(holder, parts[-2], new_mod)
-            n_swap += 1
-            swapped_bytes += new_mod.memory_bytes()
-            _place_int4_now(new_mod)
-            pending.pop(id(mod), None)
-            return True
-        except Exception:
-            # 構築失敗: 脱量子化して生割当て (meta残しを防ぐ)
-            pending.pop(id(mod), None)
-            _fused_packed_fallback(stash)
-            return False
+        return _flush_fused_packed(mod, holder, stash, parts[-2])
 
     def _int4_from_shard_slice(fh, key: str, mod: nn.Linear, group_size: int = 128,
                                tgt_dtype: torch.dtype = torch.bfloat16):
@@ -1027,10 +1176,172 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     # [v13] シャード毎のgc/ヒープ返却で使う (Linux以外ではno-op)
     from .memguard import malloc_trim
 
+    # [v4.0.0] チェックポイント鍵名変換 (transformers conversion mapping) の
+    # ブリッジ。Inkling2Loop系 (Inkling-2-Mini) のように「チェックポイント上
+    # の鍵名 (attn.wo_ud 等) がモデル木の名前 (self_attn.o_proj.linear 等) と
+    # 異なる」チェックポイントでもストリーミングINT4ロードが動くようにする。
+    # 変換を持たないモデルでは変換リストが空のため挙動は一切変わらない。
+    _conv_renamings: list = []
+    _conv_converters: list = []
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        _convs = get_model_conversion_mapping(model, add_legacy=False) or []
+        from transformers.core_model_loading import (WeightRenaming,
+                                                     WeightConverter)
+        _conv_renamings = [c for c in _convs if isinstance(c, WeightRenaming)]
+        _conv_converters = [c for c in _convs if isinstance(c, WeightConverter)]
+    except Exception:
+        _conv_renamings, _conv_converters = [], []
+
+    def _renamed_and_conv(key: str) -> tuple[str, str | None]:
+        """チェックポイント鍵にリネーム列を適用し、変換器のマッチを調べる。
+
+        戻り値: (リネーム後の鍵, マッチした変換器のsourceパターン or None)。
+        実物のfrom_pretrainedと同じ順 (リネーム→変換器) で当てる —
+        変換器のスコーププレフィックス (language_model等) はリネーム後の
+        鍵名を前提とするため。
+        """
+        try:
+            from transformers.core_model_loading import (apply_converters,
+                                                         apply_renamings)
+            renamed = (apply_renamings(key, _conv_renamings)
+                       if _conv_renamings else key)
+            matched = None
+            if _conv_converters:
+                _, matched = apply_converters(renamed, _conv_converters)
+            return renamed, matched
+        except Exception:
+            return key, None
+
+    def _resolve_key_alias(key: str) -> str:
+        """チェックポイント鍵を変換マッピングでモデル側の名前へ替える。
+
+        WeightRenaming のみ適用する (単純リネーム)。WeightConverter に触れた
+        鍵 (多鍵変換: InklingのNVFP4専門家グループ等) はここでは変換しない
+        (リネームが量子化テンソルを誤った経路へ流すことを防ぐため、変換器の
+        source pattern に触れた鍵は _try_conversion_group へ回す)。
+        """
+        if not _conv_renamings and not _conv_converters:
+            return key
+        try:
+            renamed, matched = _renamed_and_conv(key)
+            if matched is not None:
+                return key   # 変換器グループの鍵: 生のまま渡す
+            if renamed == key:
+                return key
+            # 変換後の名前がモデル木に存在するか (meta骨組み上で確認)
+            try:
+                model.get_parameter(renamed)
+                return renamed
+            except Exception:
+                return key
+        except Exception:
+            return key
+
+    _conv_stash: dict[str, dict] = {}
+
+    def _pack_3d_tensor(t: torch.Tensor):
+        """[v4.0.0] メモリ上の融合3D専門家テンソル (E, out, in) をINT4パックする。
+        (_pack_3d_shard_slice のシャード読み版のテンソル直渡し版)"""
+        from .quant4 import (_pick_group, pack_into_buffers, _PACK_CHUNK_ELEMS)
+        E, out_f, in_f = int(t.shape[0]), int(t.shape[1]), int(t.shape[2])
+        pad = in_f % 2
+        total = in_f + pad
+        g = _pick_group(total, group_size)
+        ng = total // g
+        P = total // 2
+        packed = torch.empty(E * out_f, P, dtype=torch.uint8)
+        scale = torch.empty(E * out_f, ng, dtype=torch.float32)
+        rows_per_chunk = max(1, _PACK_CHUNK_ELEMS // max(1, out_f * in_f))
+        for e0 in range(0, E, rows_per_chunk):
+            e1 = min(E, e0 + rows_per_chunk)
+            tb = t[e0:e1].reshape(-1, in_f)
+            pack_into_buffers(packed, scale, tb, e0 * out_f, g)
+        return packed, scale, g, pad
+
+    def _try_conversion_group(key: str, t: torch.Tensor) -> bool:
+        """[v4.0.0] WeightConverter の多鍵グループ (InklingのNVFP4専門家等) を
+        処理する。構成テンソルが揃った時点で変換 (脱量子化) を実行し、結果の
+        モデル側テンソルを既存の融合専門家経路 (INT4パック / 生割当て) へ流す。
+        """
+        if not _conv_converters:
+            return False
+        try:
+            from transformers.core_model_loading import apply_converters
+        except Exception:
+            return False
+        renamed_key, _ = _renamed_and_conv(key)
+        for conv in _conv_converters:
+            try:
+                renamed, matched_pattern = apply_converters(renamed_key, [conv])
+            except Exception:
+                continue
+            if matched_pattern is None:
+                continue
+            slot = _conv_stash.setdefault(renamed, {"conv": conv, "tensors": {}})
+            slot["tensors"][matched_pattern] = t
+            needed = list(getattr(conv, "source_patterns", []))
+            if not all(p in slot["tensors"] for p in needed):
+                return True   # まだ揃っていない: 保持 (量子化スケール等の小テンソル)
+            _conv_stash.pop(renamed, None)
+            try:
+                # WeightConverter.convert と同一の操作列を手動適用する
+                collected = {p: [slot["tensors"][p]] for p in needed}
+                for op in getattr(conv, "operations", []):
+                    collected = op.convert(
+                        collected,
+                        source_patterns=list(conv.source_patterns),
+                        target_patterns=list(conv.target_patterns),
+                        full_layer_name=renamed, model=model)
+                tensors = [v[0] if isinstance(v, list) else v
+                           for v in collected.values()]
+                tensor = tensors[0] if tensors else None
+            except Exception:
+                return False
+            if tensor is not None:
+                _handle_converted_tensor(renamed, tensor)
+            return True
+        return False
+
+    def _handle_converted_tensor(full_name: str, tensor: torch.Tensor) -> None:
+        """変換済み (モデル側の名前の) テンソルを通常経路へ投入する。
+
+        融合3D専門家 (gate_up_proj / down_proj) はINT4パック経路へ、それ以外は
+        生割当て (評価dtypeへ鋳直し) へ流す。
+        """
+        leaf = full_name.split(".")[-1]
+        if tensor.dim() == 3 and quant == "int4" and leaf in ("gate_up_proj", "down_proj"):
+            parts = full_name.split(".")
+            holder = _walk(parts[:-2])
+            mod = getattr(holder, parts[-2], None) if holder is not None else None
+            if (holder is not None and mod is not None
+                    and getattr(mod, "num_experts", None) and id(mod) not in keep):
+                try:
+                    p, s, g, pad = _pack_3d_tensor(tensor)
+                    dims = (int(tensor.shape[1]), int(tensor.shape[2]))
+                    stash = pending.get(id(mod))
+                    if stash is None or stash.get("kind") != "fused_packed":
+                        stash = pending.setdefault(id(mod), {
+                            "kind": "fused_packed", "mod": mod, "holder": holder,
+                            "packed": {}, "dims": {}, "orig_keys": {}})
+                    stash["packed"][leaf] = (p, s, g, pad)
+                    stash["dims"][leaf] = dims
+                    stash["orig_keys"][leaf] = full_name
+                    if len(stash["packed"]) >= 2:
+                        _flush_fused_packed(mod, holder, stash, parts[-2])
+                    return
+                except Exception:
+                    pass
+        try:
+            _assign(full_name, tensor)
+        except Exception:
+            pass
+
     for sf in shard_files:
         with safe_open(str(model_dir / sf), framework="pt") as fh:
             keys = list(fh.keys())
-            for key in keys:
+            for raw_key in keys:
+                key = _resolve_key_alias(raw_key)
                 parts = key.split(".")
                 leaf = parts[-1]
                 swapped = False
@@ -1040,7 +1351,7 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                     if (isinstance(mod, nn.Linear) and id(mod) not in keep
                             and mod.in_features >= MIN_IN_FEATURES):
                         try:
-                            new_mod = _int4_from_shard_slice(fh, key, mod, group_size,
+                            new_mod = _int4_from_shard_slice(fh, raw_key, mod, group_size,
                                                              tgt_dtype)
                             setattr(holder, parts[-2], new_mod)
                             n_swap += 1
@@ -1052,18 +1363,27 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 if not swapped and quant == "int4" and leaf in ("gate_up_proj", "down_proj"):
                     # [v13] 融合3D専門家: bf16実体を作る前にシャードから直接
                     # INT4パックする (bf16の保持待ち合わせを廃止)
+                    # [v4.0.0] 読み取りは素の鍵名・木探索は変換後名で行う
                     try:
-                        if _try_fused_experts_packed(fh, key):
+                        if _try_fused_experts_packed(fh, raw_key, walk_key=key):
                             swapped = True
                     except Exception:
                         pass  # 失敗時は通常割当てへ
                 if not swapped:
-                    t = fh.get_tensor(key)
+                    t = fh.get_tensor(raw_key)
                     m_shard = _shard_re.match(key)
                     if m_shard:
                         base_key = m_shard.group("base") + (m_shard.group("rest") or "")
                         shard_groups.setdefault(base_key, {})[int(m_shard.group("idx"))] = t
                         swapped = True
+                if not swapped and _conv_converters and key == raw_key:
+                    # [v4.0.0] 多鍵変換グループ (InklingのNVFP4専門家等):
+                    # チェックポイント独自命名の量子化テンソル群を変換
+                    # (脱量子化) してモデル側テンソルを得る。リネーム済みの
+                    # 鍵 (エイリアス経路) はここに来ない。
+                    if _try_conversion_group(raw_key, t):
+                        swapped = True
+                        del t
                 if not swapped and quant == "int4":
                     # 分割形式の専門家テンソル (摂動対象でもstashして3D復元。
                     #   [v13] 1コンテナ分揃った時点で即時flush)
@@ -1238,6 +1558,193 @@ def _guard_output_dir(out_dir: Path, model_dir: Path, overwrite: bool) -> None:
         shutil.rmtree(out_abs)
 
 
+def _read_shard_header(path: Path) -> tuple[int, dict]:
+    """[v3.1.0] safetensorsシャードのヘッダ (先頭8バイトのJSON長 + JSON本体) を
+    解析し、(データ領域先頭オフセット, ヘッダ辞書) を返す。
+
+    ヘッダJSONの data_offsets はデータ領域先頭からの相対オフセット
+    (safetensors仕様)。ヘッダ自体は変更しない (書き換え対象の探索のみに使う)。
+    """
+    with open(path, "rb") as f:
+        raw = f.read(8)
+        if len(raw) != 8:
+            raise RuntimeError(f"invalid safetensors header length: {path}")
+        n = struct.unpack("<Q", raw)[0]
+        header = json.loads(f.read(n))
+    return 8 + n, header
+
+
+def _patch_shard_inplace(model_dir: Path, sf: str, key_map: dict, params,
+                         engine) -> int:
+    """[v3.1.0] --overwrite: シャードを新しいファイルへ書き出す代わりに、
+    摂動対象テンソルのバイト範囲だけを同じシャードファイル内で書き換える。
+
+    - 摂動 (engine.ablated_weight_for) は入力と同じ shape/dtype のテンソルを
+      返すため、ヘッダが記述する各テンソルのバイト範囲・サイズは変わらない。
+      ヘッダを一切書き換えずデータ領域だけを差し替えるため、ファイルは
+      safetensors として常に有効なまま元モデルと置き換わる。
+    - 一時ファイルを一切作らないため、ディスク使用量は「入力モデル+INT4変換
+      後のファイル」(オフロードスクラッチ等) を超えない。INT4評価や階層
+      オフロードでロードしている場合も同様 (書き出しは常に元モデルの
+      safetensorsから直接計算するため、INT4ロードの有無に依存しない)。
+    - テンソルを1つずつ処理する (safe_open → 摂動計算 → close → バイト
+      書き戻し)。RAMピークは通常のストリーミング書き出しと同等以下で、
+      Windowsでも読み込みハンドルと書き込みハンドルが重ならない。
+    - safetensorsの直列化はテンソルの生バイト (リトルエンディアン) をその
+      まま並べるため、torchの uint8 ビューのバイト列を同じ data_offsets へ
+      書き込めば save_file による書き出しとバイト単位で同一の結果になる。
+
+    戻り値: 書き換えた (摂動適用済み) テンソル数。
+    """
+    from safetensors import safe_open
+
+    path = model_dir / sf
+    data_base, header = _read_shard_header(path)
+    targets = []
+    for key, entry in key_map.items():
+        info = header.get(key)
+        if info is None:
+            continue   # このシャードに無いキー
+        targets.append((key, entry, tuple(info["data_offsets"])))
+
+    changed = 0
+    n_quant_skip = 0
+    for key, (comp, layer, packed), (start, end) in targets:
+        # 読み込み (mmapビュー) → 摂動計算 → ハンドルを閉じてから書き戻す
+        with safe_open(str(path), framework="pt") as fh:
+            t = fh.get_tensor(key)
+            if not t.is_floating_point():
+                # [v4.0.0] 量子化コードは --overwrite (バイト範囲書換) では
+                # 摂動できない (脱量子化→密化はサイズが変わるため非対応)。
+                # 元のまま残す (出力モデルは壊れない)。
+                n_quant_skip += 1
+                continue
+            new_w = engine.ablated_weight_for(comp, layer, params, t,
+                                               packed=packed)
+        if new_w is None:
+            continue
+        buf = new_w.detach().contiguous()
+        nbytes = buf.numel() * buf.element_size()
+        if nbytes != end - start:
+            # 摂動は入力と同形状・同dtypeを返す (engine.ablated_weight_for の
+            # 契約) ため通常発生しない。ここに来るなら実装バグ — 破壊を最小に
+            # するため、それ以降の書き換えを行わず例外で中断する。
+            raise RuntimeError(
+                f"perturbed tensor {key!r} size mismatch: "
+                f"{nbytes} != {end - start}")
+        # 生バイト列 (uint8ビュー) を16MiBチャンクで書き戻す
+        arr = buf.view(torch.uint8).numpy().reshape(-1)
+        mv = memoryview(arr)
+        try:
+            with open(path, "r+b") as f:
+                f.seek(data_base + start)
+                chunk = 1 << 24
+                for i in range(0, len(mv), chunk):
+                    f.write(mv[i:i + chunk])
+        except OSError as e:
+            raise RuntimeError(tr("overwrite_not_writable", f=sf, msg=e)) from e
+        changed += 1
+    return changed
+
+
+def _export_model_inplace(model_dir: Path, key_map: dict, params, engine) -> Path:
+    """[v3.1.0] --overwrite: 元モデルのシャードを摂動適用後の重みで上書きする。
+
+    export_model の --overwrite 版。出力先は常に model_dir となる (ローカル
+    ディレクトリ指定ならそのフォルダ、HuggingFaceリポジトリID指定なら
+    ダウンロード済みキャッシュ <cache>/hub/<repo>)。サイドカーファイル
+    (config / tokenizer / LICENSE) とリモートコード (*.py) は同じ場所に既に
+    あるためコピーせずそのまま利用し、リモートコードの互換ブロック追記
+    (v11.1) だけ通常の書き出しと同一に適用する。
+    """
+    shard_files = sorted([f for f in os.listdir(model_dir)
+                          if f.endswith(".safetensors")])
+    if not shard_files:
+        raise RuntimeError(tr("no_safetensors", d=model_dir))
+    for sf in shard_files:
+        changed = _patch_shard_inplace(model_dir, sf, key_map, params, engine)
+        print(tr("export_shard", f=sf,
+                  extra=tr("export_changed", n=changed) if changed else ""))
+    print(tr("overwrite_sidecar_kept"))
+    # [v11.1] 出力先 (=元モデル) のリモートコードに互換ブロックを追記
+    n_compat = _patch_exported_remote_code(model_dir)
+    if n_compat:
+        print(tr("export_py_compat", n=n_compat))
+    return model_dir
+
+
+def _dequant_export_tensor(model, key: str, t: torch.Tensor,
+                           get_tensor, all_keys: set[str]):
+    """[v4.0.0] 量子化専門家チェックポイント (Inkling NVFP4 / FP8等) の対象
+    テンソルを「変換グループ単位で脱量子化」して密テンソルを返す。
+
+    チェックポイント上の専門家重みがコード (uint8/int8等・非浮動小数) の場合、
+    そのまま摂動を適用すると量子化コードに算術演算が走り出力モデルを
+    静かに破壊する。ここでは transformers の変換マッピング
+    (WeightConverter) から該当グループ (weight + scale + amax +
+    outer_scale_denominator 等) を特定し、ロード時と同じ操作列で脱量子化
+    する (単一キーのみのグループはそのまま通る)。
+
+    戻り値: (密テンソル, 補助キーのリスト — 出力から落とすべき
+    scale/amax等)。グループが揃わない・変換が見付からない場合は
+    (None, []) を返し、呼び出し側は対象キーの摂動をスキップする
+    (量子化形式は保存されるため出力モデルは壊れない)。
+    """
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import (WeightConverter,
+                                                     apply_converters,
+                                                     apply_renamings)
+        convs = get_model_conversion_mapping(model, add_legacy=False) or []
+        renamings = [c for c in convs if not isinstance(c, WeightConverter)]
+        converters = [c for c in convs if isinstance(c, WeightConverter)]
+        renamed = apply_renamings(key, renamings)
+        for conv in converters:
+            scoped = conv._scoped_match(renamed)
+            if scoped is None:
+                continue
+            _prefix, _ktm, match_object = scoped
+            matched_text = match_object.group(0)   # キー内の実際の一致文字列
+            # グループ全体 (元のチェックポイント命名) を集める。
+            # source_patternsは正規表現エスケープされているため、比較は
+            # 平文 (ドットのみアンエスケープ) で行う。
+            tensors: dict[str, list] = {}
+            aux_keys: list[str] = []
+            ok = True
+            for sp in conv.source_patterns:
+                sp_plain = sp.replace("\\.", ".")
+                fk = key if sp_plain == matched_text else key.replace(matched_text, sp_plain)
+                if fk == key:
+                    tensors[sp] = [t]
+                    continue
+                if fk in all_keys:
+                    tensors[sp] = [get_tensor(fk)]
+                    aux_keys.append(fk)
+                else:
+                    ok = False   # グループ途中のシャード: このシャードでは処理しない
+                    break
+            if not ok:
+                continue
+            try:
+                collected = dict(tensors)
+                for op in getattr(conv, "operations", []):
+                    collected = op.convert(
+                        collected,
+                        source_patterns=list(conv.source_patterns),
+                        target_patterns=list(conv.target_patterns),
+                        full_layer_name=renamed, model=model)
+                out = next(iter(collected.values()))
+                if isinstance(out, list):
+                    out = out[0]
+                if out is not None and out.is_floating_point():
+                    return out, aux_keys
+            except Exception:
+                continue
+        return None, []
+    except Exception:
+        return None, []
+
+
 def export_model(
     model_dir: Path,
     out_dir: Path,
@@ -1245,6 +1752,8 @@ def export_model(
     params,
     engine,
     overwrite: bool = False,
+    replace_source: bool = False,
+    model=None,
 ) -> Path:
     """元モデルのsafetensorsシャードを1つずつ読み込み(読み取り専用)、
     摂動対象キーにだけ重み書き換えを適用して新しいモデルとして書き出す。
@@ -1255,7 +1764,12 @@ def export_model(
     で計算する (engine.ablated_weight_for の packed 引数へ渡す)。
     params:  engine.AblationParams
     engine:  engine.PatchEngine (方向・ノルム保存設定を保持)
+    [v3.1.0] replace_source=True (--overwrite) のときは out_dir を無視して
+    元モデルのシャードを上書きする (_export_model_inplace へ委譲。一時
+    ファイルを作らないためINT4実行中でもディスク使用量は増えない)。
     """
+    if replace_source:
+        return _export_model_inplace(model_dir, key_map, params, engine)
     _guard_output_dir(out_dir, model_dir, overwrite)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1266,6 +1780,35 @@ def export_model(
     if not shard_files:
         raise RuntimeError(tr("no_safetensors", d=model_dir))
 
+    n_quant_skip = 0
+
+    def _perturb_target(key: str, t: torch.Tensor, entry, get_tensor,
+                        all_keys: set[str]):
+        """[v4.0.0] 対象キー1つの摂動を計算する (量子化チェックポイント対応)。
+
+        非浮動小数 (量子化コード) のテンソルは変換グループで脱量子化してから
+        摂動し、密テンソルを返す (aux_keys は出力から落とすスケール類)。
+        戻り値: (new_w, aux_keys, dequant_failed)
+        dequant_failed=True は「量子化形式のまま摂動できない」ことを示す
+        (呼び出し側はスキップとして数え、元のまま転写する)。
+        脱量子化に成功して摂動なしが band 外 (new_w=None) の場合は
+        (None, [], False) — 元の量子化形式をそのまま維持する。
+        """
+        comp, layer, packed = entry
+        if t.is_floating_point():
+            return (engine.ablated_weight_for(comp, layer, params, t,
+                                              packed=packed), [], False)
+        dense, aux = _dequant_export_tensor(model, key, t, get_tensor,
+                                            all_keys)
+        if dense is None:
+            return None, [], True
+        new_w = engine.ablated_weight_for(comp, layer, params, dense,
+                                          packed=packed)
+        if new_w is None:
+            # 摂動なしだが密化は不要 — 元の量子化形式のままに戻す
+            return None, [], False
+        return new_w, aux, False
+
     def _export_shard_streamed(sf: str) -> int:
         """[v16] シャードをストリーミング書き出す (ピークRAM = 対象テンソル数分)。
 
@@ -1274,21 +1817,34 @@ def export_model(
         展開しない)。摂動対象キーだけ実体化 (fp32計算→元dtype) して差し
         替える。失敗時は例外を投げず None を返さず raise する (呼び出し側で
         従来経路へフォールバック)。
+        [v4.0.0] 量子化対象キーは脱量子化→摂動→密書き出し (スケール類の
+        補助キーは出力から落とす — transformersの新形式として単体読込可)。
         """
+        nonlocal n_quant_skip
         changed = 0
         with safe_open(str(model_dir / sf), framework="pt") as fh:
             all_keys = list(fh.keys())
-            sd: dict[str, torch.Tensor] = {}
+            skip_keys: set[str] = set()
+            overrides: dict[str, torch.Tensor] = {}
             for key in all_keys:
                 entry = key_map.get(key)
-                new_w = None
-                if entry is not None:
-                    comp, layer, packed = entry
-                    new_w = engine.ablated_weight_for(comp, layer, params,
-                                                      fh.get_tensor(key),
-                                                      packed=packed)
+                if entry is None:
+                    continue
+                t0 = fh.get_tensor(key)
+                new_w, aux, q_fail = _perturb_target(key, t0, entry,
+                                                     fh.get_tensor,
+                                                     set(all_keys))
                 if new_w is not None:
-                    sd[key] = new_w
+                    overrides[key] = new_w
+                    skip_keys.update(aux)
+                elif q_fail:
+                    n_quant_skip += 1
+            sd: dict[str, torch.Tensor] = {}
+            for key in all_keys:
+                if key in skip_keys:
+                    continue   # 量子化グループの補助キー (scale/amax等)
+                if key in overrides:
+                    sd[key] = overrides[key]
                     changed += 1
                 else:
                     sd[key] = fh.get_tensor(key)
@@ -1297,18 +1853,25 @@ def export_model(
 
     def _export_shard_bulk(sf: str) -> int:
         """従来経路: シャードを一括でRAMに読んで書き出す (互換フォールバック)。"""
+        nonlocal n_quant_skip
         sd = load_file(str(model_dir / sf))
         changed = 0
+        skip_keys: set[str] = set()
         for key in list(sd.keys()):
             entry = key_map.get(key)
             if entry is None:
                 continue
-            comp, layer, packed = entry
-            new_w = engine.ablated_weight_for(comp, layer, params, sd[key],
-                                              packed=packed)
+            new_w, aux, q_fail = _perturb_target(key, sd[key], entry,
+                                                 lambda k: sd[k],
+                                                 set(sd.keys()))
             if new_w is not None:
                 sd[key] = new_w
+                skip_keys.update(aux)
                 changed += 1
+            elif q_fail:
+                n_quant_skip += 1
+        for k in skip_keys:
+            sd.pop(k, None)
         save_file(sd, str(out_dir / sf), metadata={"format": "pt"})
         del sd
         return changed
@@ -1324,6 +1887,8 @@ def export_model(
         written.append(sf)
         print(tr("export_shard", f=sf,
                   extra=tr("export_changed", n=changed) if changed else ""))
+    if n_quant_skip:
+        print(tr("export_quant_skip", n=n_quant_skip))
 
     # サイドカーコピー
     copied = 0
@@ -1449,7 +2014,12 @@ def export_lora_adapter(
                 w = kp.weight_at(layer)
                 if w <= 0 or mpath in done_paths:
                     continue
-                Wf = fh.get_tensor(key).to(torch.float32)
+                t0 = fh.get_tensor(key)
+                if not t0.is_floating_point():
+                    # [v4.0.0] 量子化コード (uint8/int8) はLoRA因子化の対象に
+                    # できない — スキップ (missing としてカウントされる)
+                    continue
+                Wf = t0.to(torch.float32)
                 if Wf.dim() != 2:
                     continue
                 if matrix_mode:

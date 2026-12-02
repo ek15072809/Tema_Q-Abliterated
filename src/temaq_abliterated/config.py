@@ -180,6 +180,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--restart", action="store_true", help="Discard the existing checkpoint and start over")
     p.add_argument("--no-export", action="store_true", help="Do not export the model")
     p.add_argument("--overwrite-output", action="store_true", help="Overwrite the output directory if it exists")
+    p.add_argument("--overwrite", action="store_true",
+                   help="[v3.1.0] Replace the INPUT model itself with the processed "
+                        "model (destructive; back up the model first). Local directory "
+                        "input: the files in that directory are overwritten in place. "
+                        "HuggingFace repo id input: the downloaded cache copy "
+                        "(<cache>/hub/<repo>) is overwritten in place (re-running with "
+                        "the same repo id re-downloads the original files). Instead of "
+                        "writing new shard files, only the byte ranges of the perturbed "
+                        "tensors are rewritten inside the existing shards, so no "
+                        "temporary copy is created and the disk usage never exceeds "
+                        "input model + INT4 conversion files (INT4 / offload runs "
+                        "included). Applies to the full-model export; with "
+                        "--export-format lora the input model is not modified")
     p.add_argument("--no-report", action="store_true", help="Do not write report PNGs")
     p.add_argument("--report-file", default=None, help="Path of the report PNG (auto if omitted)")
     p.add_argument("--cache-dir", default=None, help="Cache root directory (<workdir>/cache if omitted)")
@@ -239,6 +252,7 @@ class Settings:
     restart: bool = False
     no_export: bool = False
     overwrite_output: bool = False
+    overwrite: bool = False           # [v3.1.0] 元モデルを処理後のモデルで上書き
     no_report: bool = False
     report_file: str | None = None
     cache_dir: str | None = None
@@ -388,6 +402,7 @@ def load_settings(argv: list[str] | None = None) -> tuple[Settings, argparse.Nam
     s.restart = ns.restart
     s.no_export = ns.no_export
     s.overwrite_output = ns.overwrite_output
+    s.overwrite = bool(getattr(ns, "overwrite", False))
     s.no_report = ns.no_report
     s.report_file = ns.report_file
     s.cache_dir = ns.cache_dir

@@ -34,6 +34,22 @@ v3.0.1の主な変更 (不具合修正):
     がJを上書きしJ最良試行が候補から漏れていた)。検証済み候補は実測
     拒否率で罰則を再計算した実効Jで並べる
   - 検証スキップ経路で候補番号を採番していなかった (全行0表示) 問題を修正
+
+v3.1.0の主な変更 (新機能: --overwrite):
+  - --overwrite を追加: 処理後のモデルで元モデル自身を上書きする。
+    ローカルディレクトリ指定ではそのフォルダを、HuggingFaceリポジトリID
+    指定ではダウンロード済みキャッシュ (<workdir>/cache/hub/<repo>) を
+    上書きする (破壊的処理のため事前バックアップを推奨。同じリポジトリ
+    IDで再実行すると元のファイルが再ダウンロードされる)。
+  - 上書きは新しいシャードファイルを書き出すのではなく、摂動対象
+    テンソルのバイト範囲だけを既存シャード内で書き換える (摂動は入力と
+    同一の shape/dtype を返すためヘッダは不変で、ファイルは safetensors
+    として常に有効)。一時ファイル・モデルの複製を作らないため、INT4評価
+    や階層オフロードでロードしている場合でもディスク使用量は
+    「入力モデル+INT4変換後のファイル」を超えない。
+  - --export-format lora のみの書き出しでは入力モデルを変更しない
+    (アダプターは通常どおり別ディレクトリへ出力)。既定 (フラグ無指定) の
+    挙動は従来どおり元モデルを一切変更しない。
 """
 
 from __future__ import annotations
@@ -1752,6 +1768,16 @@ def run_pipeline(settings: Settings) -> int:
     if want_lora_out and not want_model_out and settings.output is None:
         # アダプターのみで --output 未指定: 出力先に -lora サフィックス
         output_dir = Path(str(output_dir) + "-lora")
+    # [v3.1.0] --overwrite: 処理後のモデルで元モデル自身を上書きする
+    # (ローカル指定ならそのフォルダ、HFリポジトリID指定ならダウンロード済み
+    # キャッシュ <cache>/hub/<repo>)。上書きは新しいシャードファイルを作らず
+    # 摂動対象テンソルのバイト範囲だけを元シャード内で書き換えるため、
+    # INT4評価・階層オフロード実行中でもディスク使用量は「入力モデル+
+    # INT4変換後のファイル」を超えない (--export-format lora のみのときは
+    # 入力モデルを変更しない)。
+    overwrite_source = bool(settings.overwrite and want_model_out)
+    if overwrite_source:
+        output_dir = model_dir
     exported_dirs: list[Path] = []
     if not settings.no_export and not settings.dry_run:
         from .modelio import (OutputDirError, export_lora_adapter, export_model,
@@ -1776,13 +1802,21 @@ def run_pipeline(settings: Settings) -> int:
         # (対話時) または自動修正 (非対話時) を行って再試行する。
         # なお出力先が「存在するが空」のフォルダの場合は modelio 側で
         # エラーにせずそのまま使用する。
+        if settings.overwrite:
+            if overwrite_source:
+                _log(tr("overwrite_notice", dir=model_dir))
+                if settings.output is not None:
+                    _log(tr("overwrite_output_ignored"))
+            else:
+                _log(tr("overwrite_lora_only"))
         model_exported = False
         if want_model_out:
             for _repair in range(8):
                 _log("\n" + tr("export_section", dir=output_dir))
                 try:
                     export_model(model_dir, output_dir, key_map, result_params, engine,
-                                 overwrite=settings.overwrite_output)
+                                 overwrite=settings.overwrite_output,
+                                 replace_source=overwrite_source, model=model)
                     model_exported = True
                     break
                 except OutputDirError as e:
@@ -2068,7 +2102,11 @@ def _direct_pipeline(settings: Settings, model_dir: Path,
         _log(tr("model_remote_code"))
         remote_cls = _apply_remote_code_compat(model_dir)
     cfg_obj = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
-    with _params_on_meta():
+    # [v4.0.0] default_dtype: from_pretrained と同じ構築条件
+    # (既定dtypeパラメータ→bf16相当 / 明示fp32パラメータ→fp32保持)
+    from .modelio import _base_dtype_for
+    _dd = _base_dtype_for(settings.eval_dtype if settings.eval_dtype not in ("auto", "int4", "int8") else "bfloat16")
+    with _params_on_meta(default_dtype=_dd):
         try:
             model = auto_cls.from_config(cfg_obj, trust_remote_code=trust_rc)
         except Exception:
@@ -2140,6 +2178,14 @@ def _direct_pipeline(settings: Settings, model_dir: Path,
     lora_dir: Path | None = None
     if want_lora_out and not want_model_out and settings.output is None:
         output_dir = Path(str(output_dir) + "-lora")
+    # [v3.1.0] --overwrite: 処理後のモデルで元モデル自身を上書きする
+    # (run_pipeline と同一の挙動: ローカル指定ならそのフォルダ、HFリポジトリ
+    # ID指定ならダウンロード済みキャッシュ。バイト範囲書き換えのためディスク
+    # 使用量は増えない)。directモードは探索を行わない分、上書きの危険性に
+    # 注意 (事前バックアップを推奨)。
+    overwrite_source = bool(settings.overwrite and want_model_out)
+    if overwrite_source:
+        output_dir = model_dir
     if want_lora_out:
         key_map, lora_paths = _safetensors_key_map(
             model, model_dir, registry, collect_paths=True)
@@ -2148,6 +2194,13 @@ def _direct_pipeline(settings: Settings, model_dir: Path,
         lora_paths = {}
     _log(tr("export_keys", n=len(key_map)))
 
+    if settings.overwrite:
+        if overwrite_source:
+            _log(tr("overwrite_notice", dir=model_dir))
+            if settings.output is not None:
+                _log(tr("overwrite_output_ignored"))
+        else:
+            _log(tr("overwrite_lora_only"))
     exported_dirs: list[Path] = []
     model_exported = False
     if want_model_out:
@@ -2155,7 +2208,8 @@ def _direct_pipeline(settings: Settings, model_dir: Path,
             _log("\n" + tr("export_section", dir=output_dir))
             try:
                 export_model(model_dir, output_dir, key_map, result_params, engine,
-                             overwrite=settings.overwrite_output)
+                             overwrite=settings.overwrite_output,
+                             replace_source=overwrite_source, model=model)
                 model_exported = True
                 break
             except OutputDirError as e:
