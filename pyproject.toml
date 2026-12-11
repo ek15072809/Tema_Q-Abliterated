@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "temaq-abliterated"
-version = "4.0.0"
+version = "4.1.0"
 description = "An automated LLM abliteration tool powered by SCAPE (Structured Cached Abliteration with Prefix Evaluation), featuring CPU-only optimization (of course with GPU), fast surrogate-based candidate evaluation, multi-direction guard mode, and quality-preserving parameter search."
 readme = "README.md"
 license = { text = "MIT" }

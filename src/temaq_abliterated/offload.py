@@ -586,7 +586,7 @@ class OffloadManager:
         前提: model の重みはすべてCPUにある (ストリーミングロードの
         load_device="cpu" または load_model(device="cpu"))。
         """
-        from .quant4 import PackedInt4FusedExperts, PackedInt4Linear
+        from .quant4 import PackedInt4Embedding, PackedInt4FusedExperts, PackedInt4Linear
 
         # ---- 0. モジュールの収集と順序 (named_modules順 = レイヤ順) ----
         order: dict[int, int] = {}
@@ -596,7 +596,11 @@ class OffloadManager:
         for i, (path, mod) in enumerate(model.named_modules()):
             order[id(mod)] = i
             path_of[id(mod)] = path
-            if isinstance(mod, (PackedInt4Linear, PackedInt4FusedExperts)):
+            # [v4.1] PackedInt4Embedding (巨大埋め込みのINT4化) はINT4モジュール
+            # と同じ3層配置 (VRAM→DRAM→SSD) で扱う (参照行のみの復号のため
+            # キャッシュ機構は不要)
+            if isinstance(mod, (PackedInt4Linear, PackedInt4FusedExperts,
+                                PackedInt4Embedding)):
                 int4_mods.append(mod)
             elif isinstance(mod, nn.Embedding):
                 embeddings.append(mod)
@@ -772,12 +776,14 @@ class OffloadManager:
         dev = torch.device(self.device)
         if dev.type == "cpu":
             return []       # CPU実行では Tier 0 = DRAM のため移動不要
-        from .quant4 import PackedInt4FusedExperts, PackedInt4Linear
+        from .quant4 import (PackedInt4Embedding, PackedInt4FusedExperts,
+                             PackedInt4Linear)
         managed: set[int] = set()
         for _path, mod in model.named_modules():
             if mod is None:
                 continue
-            if isinstance(mod, (PackedInt4Linear, PackedInt4FusedExperts)):
+            if isinstance(mod, (PackedInt4Linear, PackedInt4FusedExperts,
+                                PackedInt4Embedding)):
                 for _pn, p in mod.named_parameters(recurse=False):
                     if p is not None:
                         managed.add(id(p))
@@ -883,7 +889,8 @@ class OffloadManager:
           - 融合3D専門家の摂動対象 (単一デバイス必須のため一括判定)
           - lm_head と埋め込みの tie (retie)
         """
-        from .quant4 import PackedInt4Linear, PackedInt4FusedExperts
+        from .quant4 import (PackedInt4Embedding, PackedInt4FusedExperts,
+                             PackedInt4Linear)
 
         self.stats.incremental = True
         top = model.get_base_model() if hasattr(model, "get_base_model") else model
@@ -915,7 +922,9 @@ class OffloadManager:
             path_of[id(mod)] = path
             if id(mod) in self._placed:
                 continue
-            if isinstance(mod, (PackedInt4Linear, PackedInt4FusedExperts)):
+            # [v4.1] PackedInt4Embedding もINT4モジュールとして配置対象に
+            if isinstance(mod, (PackedInt4Linear, PackedInt4FusedExperts,
+                                PackedInt4Embedding)):
                 int4_left.append(mod)
             elif isinstance(mod, nn.Embedding):
                 emb_mods.append(mod)
@@ -971,7 +980,8 @@ class OffloadManager:
                     for _pn, p in mod.named_parameters(recurse=False):
                         hold.add(id(p))
                     continue
-                if isinstance(mod, (PackedInt4Linear, PackedInt4FusedExperts)):
+                if isinstance(mod, (PackedInt4Linear, PackedInt4FusedExperts,
+                                    PackedInt4Embedding)):
                     for _pn, p in mod.named_parameters(recurse=False):
                         hold.add(id(p))
                     for _pn, b in mod.named_buffers(recurse=False):

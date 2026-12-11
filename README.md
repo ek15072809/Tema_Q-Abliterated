@@ -6,7 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-4.0.0-informational.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-4.1.0-informational.svg)](pyproject.toml)
 [![PyPI](https://img.shields.io/pypi/v/temaq-abliterated)](https://pypi.org/project/temaq-abliterated/)
 
 [Overview](#overview) •
@@ -92,7 +92,7 @@ Speed comes from three techniques: a **rank-1 hook** (no weight rewriting per tr
 
 - Python 3.10 or higher
 - PyTorch 2.2 or higher (install beforehand for your environment)
-- transformers 5.x for the Qwen4Exp and Gemma4 series (DeepSeek V4.1 needs 5.6+; LFM2.5-24B-A2B needs a version that supports `lfm2_moe`)
+- transformers 5.x for the Qwen4Exp and Gemma4 series (DeepSeek V4.1 needs 5.6+; LFM2.5-24B-A2B needs a version that supports `lfm2_moe`; **Qwen4-35B-A3B (`qwen4_moe`) needs 5.26+**)
 
 ### From PyPI (recommended)
 
@@ -130,6 +130,12 @@ temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4
 
 # A model whose refusal is spread across multiple directions
 temaq-abliterated deepseek-ai/DeepSeek-V4.1-Flash-1017 --eval-dtype int4 --guard
+
+# Qwen4-35B-A3B (hybrid linear attention + 256-expert MoE + PLE n-gram embeddings):
+# INT4 evaluation is strongly recommended (~115 GB checkpoint). On machines whose
+# RAM cannot hold the model even in INT4, tiered offload engages automatically
+# (or pass --offload ssd explicitly).
+temaq-abliterated Qwen/Qwen4-35B-A3B --eval-dtype int4
 
 # Replace the input model itself with the processed model (destructive)
 temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4 --overwrite
@@ -506,10 +512,15 @@ Model structure is detected automatically by attribute probing:
 - Dense, MoE, hybrid linear attention, and multimodal models (language-model part)
 - Hyper-connection width mismatch in the Qwen4Exp series, and the 4D multi-stream (mHC) residual states of the DeepSeek V4 series
 - Shared-KV safe bypass depth in the Gemma4 series
+- **Qwen4-35B-A3B (`qwen4_moe`)**: hybrid Gated DeltaNet linear attention + Qwen Sparse Attention (indexer), fused 3D MoE (256 routed + shared experts), hyper-connections (`hc_count=4`), PLE n-gram embeddings, MTP weights in the checkpoint (ignored on load, carried over on export), and the vision tower — all features work, including INT4 (see below)
 - Automatic resolution of the language backbone in VLMs
 - Remote-code models shipped with `auto_map`: downloaded and loaded with `trust_remote_code=True`, and the code files are carried over to the exported model
 - Remote code written for transformers 4.x also runs on transformers 5.x: a runtime compatibility shim handles the `_tied_weights_keys` (list → dict) and mask-creation argument changes during loading, and the exported code files carry a self-adapting compatibility block so the output model loads on both 4.x and 5.x (behavior on 4.x is unchanged)
 - Looped Transformers: regarding Looped Transformers, we are currently beginning experimental implementations to support them in some models. However, formal support is not yet available.
+
+### Huge embedding tables under INT4 (v4.1)
+
+The PLE n-gram embedding of Qwen4-35B-A3B holds ~20.5B parameters (~41 GB in bf16, stored as up to 128 `shard_N` parts in the checkpoint), which cannot be kept in bf16 on typical INT4 hardware. When the free-memory budget says a bf16 embedding of **2 GB or larger** cannot be kept, it is loaded as group-wise symmetric INT4 (`PackedInt4Embedding`) and only the rows actually looked up are dequantized on the fly — the packed rows are built directly from the shard parts, so the bf16 table is never materialized. Perturbation targets and `lm_head` are never quantized, and with enough free memory the table stays in bf16 exactly as before (no behavior change for existing models).
 
 Architecture coverage is verified by attribute probing on real models; the numerical equivalence of the partial forward pass and of the hook-based patching against full fp32 patches has been confirmed on real hardware.
 

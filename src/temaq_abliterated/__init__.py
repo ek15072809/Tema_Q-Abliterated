@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""temaq_abliterated: LLMの方向指向削除(非検閲化)を探索的に実行するツール (v4.0.0)。
+"""temaq_abliterated: LLMの方向指向削除(非検閲化)を探索的に実行するツール (v4.1.0)。
 
 SCAPE (Structured Cached Abliteration with Prefix Evaluation) と呼ぶ
 独自の効率化探索アルゴリズムによって、GPUがないCPU環境でも
@@ -27,25 +27,35 @@ SCAPE (Structured Cached Abliteration with Prefix Evaluation) と呼ぶ
     バイト範囲だけを既存シャード内で書き換えるため一時ファイルを作らず、
     INT4実行中でもディスク使用量は増えない (v3.1.0)。
 
-v4.0.0 の変更:
-  - [fix] ガードモードが Qwen3.5系MoE (Surogate3.7-35B-A3B 等) で
-    「stack expects each tensor to be equal size, but got [512] at entry 0
-    and [2048] at entry 32」でクラッシュする問題を修正 (融合専門家
-    コンテナと共有専門家down_projの入力を同一バケットへ混在捕捉した
-    ことが原因 — バケット単位で出力空間適合へ切替)。
-  - [arch] Inkling-2-Mini (inkling2_loop) 対応: ゲート付き出力射影
-    (o_proj.linear) の摂動対象検出、チェックポイント独自命名
-    (attn.wo_ud / mlp.experts.w13_weight...) の変換ブリッジ (ストリーミング
-    INT4ロード)、NVFP4量子化専門家の脱量子化→摂動→密書き出し。
-  - [arch] SenseNova-Loop-9B (sensenova_loop) 対応: リモートコード互換
-    (旧来の出力クラス名エイリアス / キャッシュ引数名衝突の吸収)、
-    mHCルータのFP32保持。
-  - [arch] ERNIE-5.5-Flash-Preview (ernie5_5_moe) 対応: hybrid MLA +
-    block_sparse_moe (w1/w2/w3分割専門家) + ハイパーコネクション混合幅。
-  - [fix] ストリーミングロードのdtype規則を from_pretrained と同一化
-    (MoEルータ等のfp32明示パラメータをfp32保持 — 従来は一律bf16へ
-    鋳直して forward がdtype不一致で落ちるモデルがあった)。
+v4.1.0 の変更:
+  - [arch] Qwen4-35B-A3B (qwen4_moe) 対応: ハイブリッド線形アテンション
+    (Gated DeltaNet) + Qwen Sparse Attention (indexer付き)・融合3D MoE
+    (256専門家 + 共有専門家)・ハイパーコネクション (hc_count=4)・
+    PLE n-gram埋め込み・ビジョンタワー (Qwen4MoeForConditionalGeneration)
+    をすべて属性プロービングで自動検出し、全機能 (通常/ガード/
+    INT4/INT8/オフロード/上書き/LoRA/直接適用) が動作する。
+  - [arch][INT4] 巨大埋め込みテーブルのINT4化 (PackedInt4Embedding):
+    Qwen4-35B-A3BのPLE n-gram埋め込みは約20.5Bパラメータ (bf16で約41GB)
+    あり、従来の「埋め込みはbf16保持」のままだとストリーミングINT4
+    ロードでもRAMに載らない。bf16保持がメモリ的に不可能な巨大埋め込み
+    (閾値2GB以上・メモリ予算判定) を行単位のグループ対称INT4で保持し、
+    参照された行だけをその場で復号する。チェックポイント上の
+    shard_N 分割 (最大128分割) から直接パックするためbf16実体を
+    一切作らない (ピークはパック済みバッファ分のみ)。
+    メモリに余裕がある環境では従来どおりbf16保持 (既存モデルの挙動は
+    一切変わらない)。
+  - [fix] 融合3D専門家チェックポイントの分割形式
+    (experts.{e}.gate_proj/up_proj/down_proj.weight — save_pretrainedの
+    出力形式) のストリーミングINT4ロードが、transformersの多鍵
+    WeightConverterに鍵を先に消費されて「最後の1専門家だけ」の3D
+    テンソル (E=1) を作り、forwardが "matrix batch sizes have to match"
+    で失敗する問題を修正 (分割形式専門家のstash判定を変換グループより
+    優先)。
+  - [fix] shard分割テンソル (n-gram埋め込み等) の巨大テーブルを
+    「部分を全保持してから連結」する従来方式 (全体×2倍の一時メモリ)
+    から、シャードヘッダ事前スキャンで求めた行オフセットの事前確保
+    バッファへ部分ごとに書き込む方式に変更 (bf16保持時のピークを半減)。
 """
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 __all__ = ["cli"]

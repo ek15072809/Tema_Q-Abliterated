@@ -700,6 +700,104 @@ def _fused_keep_infeasible(model_dir: Path, device: str, fused_gb: float,
         return False
 
 
+def _embedding_int4_budget_gb(device: str, weights_budget_gb: float | None) -> float | None:
+    """[v4.1] 巨大埋め込みのbf16保持可否判定に使う予算 (GB)。
+
+    _fused_keep_infeasible と同一の基準 (CPU: 空きRAM×0.90 /
+    GPU: 空きVRAM×0.82 / オフロード時: 重み予算×0.60)。
+    計測不能の場合は None (既存挙動 = 量子化しない)。
+    """
+    try:
+        from .memguard import ram_available_gb, vram_free_gb
+        if weights_budget_gb is not None and device.startswith("cuda"):
+            return weights_budget_gb * 0.60
+        if device.startswith("cuda"):
+            vfree, _ = vram_free_gb(device)
+            return vfree * 0.82 if vfree > 0 else None
+        avail = ram_available_gb()
+        return avail * 0.90 if avail > 0 else None
+    except Exception:
+        return None
+
+
+def plan_embedding_int4(model: nn.Module, model_dir: Path, device: str,
+                        quant: str = "int4",
+                        weights_budget_gb: float | None = None) -> dict[str, nn.Module]:
+    """[v4.1] bf16のまま保持するとメモリに収まらない巨大埋め込みを選ぶ。
+
+    Qwen4-35B-A3B (qwen4_moe) のPLE n-gram埋め込みは約20.5Bパラメータ
+    (bf16で約41GB) あり、従来の「埋め込みは量子化しない」方針のままだと
+    ストリーミングINT4ロードでもRAMに載らない。本関数は
+    plan_load_strategy の est_int4 (disk×0.30 + margin) と同じ近似で
+    「埋め込みをbf16のまま残した場合の投影メモリ」を計算し、予算を超える
+    巨大埋め込み (EMB_INT4_MIN_BYTES以上) を大きい順にINT4化対象へ切り
+    替える。メモリに余裕がある環境 (巨大埋め込みをbf16のまま載せられる)
+    では何も選ばれないため、既存モデル・既存環境の挙動は一切変わらない。
+
+    lm_head と重み共有 (tie) された埋め込みは出力精度のため対象外。
+
+    戻り値: {named_modules準拠のパス: nn.Embeddingモジュール}
+    """
+    if quant != "int4":
+        return {}
+    try:
+        from .quant4 import EMB_INT4_MIN_BYTES
+    except Exception:
+        return {}
+    lm_weight = None
+    top = model.get_base_model() if hasattr(model, "get_base_model") else model
+    lm = getattr(top, "lm_head", None)
+    if lm is not None:
+        lm_weight = getattr(lm, "weight", None)
+    cands: list[tuple[str, nn.Module, int]] = []
+    for path, mod in model.named_modules():
+        if not isinstance(mod, nn.Embedding):
+            continue
+        w = getattr(mod, "weight", None)
+        if not torch.is_tensor(w):
+            continue
+        if lm_weight is not None and w is lm_weight:
+            continue   # lm_headとtie → 量子化しない
+        nbytes = int(w.numel() * 2)   # bf16換算 (meta骨組みでも形状は使える)
+        if nbytes >= EMB_INT4_MIN_BYTES:
+            cands.append((path, mod, nbytes))
+    if not cands:
+        return {}
+    budget = _embedding_int4_budget_gb(device, weights_budget_gb)
+    if budget is None or budget <= 0:
+        return {}
+    try:
+        from .memguard import model_disk_gb
+        disk = model_disk_gb(model_dir)
+    except Exception:
+        disk = 0.0
+    if disk <= 0:
+        return {}
+    gb = 1024 ** 3
+    cands.sort(key=lambda c: -c[2])
+    emb_all = sum(c[2] for c in cands) / gb
+    kept = emb_all
+    quantized = 0.0
+    chosen: dict[str, nn.Module] = {}
+    for path, mod, nbytes in cands:
+        # 投影メモリ: (disk - 候補埋め込み) × 0.30 + INT4化分 + bf16保持分 + margin
+        projected = (disk - emb_all) * 0.30 + quantized + kept + 0.95
+        if projected <= budget:
+            break
+        chosen[path] = mod
+        quantized += (nbytes / gb) * 0.28
+        kept -= nbytes / gb
+    return chosen
+
+
+#: [v4.1] shard分割テンソルを「部分を全部保持してから連結」ではなく
+#: 事前確保バッファへ書き込むようにする最小サイズ (bf16バイト)。
+#: n-gram埋め込みのような巨大テーブルでは、従来の cat 方式は
+#: 部分 (全体分) + 連結結果 (全体分) の2倍を一時持有するため、
+#: 巨大埋め込みをbf16保持する大メモリ環境でもロードが破綻する。
+_EMB_PREALLOC_MIN_BYTES = 1 * (1024 ** 3)
+
+
 def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                         quant: str = "int4", components: str = "both",
                         group_size: int = 128, dtype: str = "bfloat16",
@@ -826,6 +924,14 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
             print(tr("stream_fused_auto", gb=fused_gb, avail=_avail_gb_for(device),
                      n=n_fused_dropped))
 
+    # --- 2b) [v4.1] 巨大埋め込み (PLE n-gram等) のINT4化計画 ---
+    # Qwen4-35B-A3B (qwen4_moe) のn-gram埋め込みはbf16で約41GBあり、
+    # 量子化しないとストリーミングINT4ロードでもRAMに載らない。
+    # メモリに余裕がある環境では対象が空 (= 従来どおりbf16保持)。
+    emb_int4_mods = plan_embedding_int4(model, model_dir, device, quant=quant,
+                                        weights_budget_gb=weights_budget_gb)
+    n_emb_int4 = 0
+
     # --- 3) シャードを1テンソルずつ読んで割り当て ---
     shard_files = sorted([f for f in os.listdir(model_dir) if f.endswith(".safetensors")])
     if not shard_files:
@@ -880,6 +986,163 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                     return None
                 cur = nxt
         return cur
+
+    # ------------------------------------------------ [v4.1] 埋め込みshard分割の事前レイアウト
+    # 巨大埋め込みの shard_N 部分 (n-gram埋め込みはチェックポイント上で
+    # 最大128分割) を「全部保持してから連結」すると、部分 (全体分) と
+    # 連結結果 (全体分) の2倍を一時持有する。ここではシャードヘッダを
+    # 事前スキャンして各部分の行オフセットを求め、事前確保バッファへ
+    # 部分ごとに書き込む (INT4化対象はパック済みバッファへ直接パック)。
+    _emb_prealloc: dict[str, dict] = {}   # モジュールパス -> plan
+
+    def _emb_prealloc_plan_for(mod_path: str) -> dict | None:
+        """対象モジュールパスの事前確保計画を作る (初回のみ)。"""
+        if mod_path in _emb_prealloc:
+            plan0 = _emb_prealloc[mod_path]
+            return plan0 or None
+        mod = _walk(mod_path.split("."))
+        if not isinstance(mod, nn.Embedding):
+            _emb_prealloc[mod_path] = {}   # 埋め込みでない: 以降の走査を省く
+            return None
+        w = mod.weight
+        if not torch.is_tensor(w) or w.dim() != 2:
+            _emb_prealloc[mod_path] = {}
+            return None
+        V, D = int(w.shape[0]), int(w.shape[1])
+        bf16_bytes = V * D * 2
+        is_int4 = any(mod is m for m in emb_int4_mods.values())
+        if not is_int4 and bf16_bytes < _EMB_PREALLOC_MIN_BYTES:
+            _emb_prealloc[mod_path] = {}   # 小さい: 従来のcat経路のまま
+            return None
+        from .quant4 import _pick_group
+        pad = D % 2
+        total = D + pad
+        g = _pick_group(total, group_size)
+        ng = total // g
+        P = total // 2
+        if is_int4:
+            packed = torch.empty(V, P, dtype=torch.uint8)
+            scale = torch.empty(V, ng, dtype=torch.float32)
+            plan = {"kind": "int4", "mod_path": mod_path, "V": V, "D": D,
+                    "g": g, "pad": pad, "packed": packed, "scale": scale,
+                    "parts": {}, "done_parts": set(), "filled": 0, "total_rows": 0}
+        else:
+            buf = torch.empty(V, D, dtype=tgt_dtype)
+            plan = {"kind": "bf16", "mod_path": mod_path, "V": V, "D": D,
+                    "buf": buf, "parts": {}, "done_parts": set(),
+                    "filled": 0, "total_rows": 0}
+        _emb_prealloc[mod_path] = plan
+        return plan
+
+    if emb_int4_mods:
+        emb_gb = sum(int(m.weight.numel()) * 2 for m in emb_int4_mods.values()) / (1024 ** 3)
+        print(tr("emb_int4_auto", n=len(emb_int4_mods), gb=emb_gb,
+                 avail=_avail_gb_for(device)))
+
+    def _emb_scan_shard_headers() -> None:
+        """シャードヘッダを事前スキャン (データは読まない): 各shard_N部分の
+        行数を行オフセットへ確定させる。部分がどのシャードファイルに
+        どんな順で現れても、正しい位置へ書き込めるようになる。
+        """
+        for _sf in shard_files:
+            try:
+                with safe_open(str(model_dir / _sf), framework="pt") as _fh:
+                    for _rk in _fh.keys():
+                        _mk = _shard_re.match(_resolve_key_alias(_rk))
+                        if not _mk:
+                            continue
+                        _base = _mk.group("base")
+                        _rest = _mk.group("rest") or ""
+                        # base がモデル木上の埋め込みモジュールパスと一致するか
+                        # (rest は ".weight" のみ対応。qwen4_moe等はこの書式)
+                        if _rest not in (".weight", ""):
+                            continue
+                        plan = _emb_prealloc_plan_for(_base)
+                        if plan is None:
+                            continue
+                        try:
+                            shape = _fh.get_slice(_rk).get_shape()
+                        except Exception:
+                            continue
+                        if len(shape) != 2:
+                            continue
+                        plan["parts"][int(_mk.group("idx"))] = int(shape[0])
+            except Exception:
+                pass
+        # 行オフセットの確定 (idx昇順の累積。連結はdim=0のため)
+        for plan in list(_emb_prealloc.values()):
+            if not isinstance(plan, dict) or not plan:
+                continue
+            off = 0
+            for idx in sorted(plan["parts"].keys()):
+                nrows = plan["parts"][idx]
+                plan["parts"][idx] = (off, nrows)
+                off += nrows
+            plan["total_rows"] = off
+
+    def _emb_prealloc_feed(mod_path: str, idx: int, t: torch.Tensor) -> bool:
+        """shard分割テンソルの1部分を事前確保バッファへ書き込む。消費時 True。"""
+        plan = _emb_prealloc.get(mod_path)
+        if not isinstance(plan, dict) or not plan or idx not in plan["parts"]:
+            return False
+        if idx in plan["done_parts"]:
+            return True   # 重複キー: 破棄
+        off, nrows = plan["parts"][idx]
+        if t.dim() != 2 or int(t.shape[0]) != nrows:
+            return False   # 想定外の形状: 従来経路へ
+        if plan["kind"] == "int4":
+            from .quant4 import pack_into_buffers
+            pack_into_buffers(plan["packed"], plan["scale"], t, off, plan["g"])
+        else:
+            plan["buf"][off:off + nrows] = t.to(tgt_dtype)
+        plan["done_parts"].add(idx)
+        plan["filled"] += nrows
+        return True
+
+    def _build_packed_embedding(plan: dict) -> bool:
+        """[v4.1] パック済みバッファから PackedInt4Embedding を構築して置換する。"""
+        nonlocal n_swap, swapped_bytes, n_emb_int4
+        from .quant4 import PackedInt4Embedding
+        parts = plan["mod_path"].split(".")
+        holder = _walk(parts[:-1])
+        if holder is None:
+            return False
+        new_mod = PackedInt4Embedding.from_packed(
+            plan["packed"], plan["scale"], plan["g"], plan["pad"],
+            plan["V"], plan["D"], device=tgt_device, weight_dtype=tgt_dtype)
+        setattr(holder, parts[-1], new_mod)
+        n_swap += 1
+        n_emb_int4 += 1
+        swapped_bytes += new_mod.memory_bytes()
+        _place_int4_now(new_mod)
+        plan["packed"] = None
+        plan["scale"] = None
+        return True
+
+    def _int4_embedding_from_shard_slice(fh, key: str, group_size_: int):
+        """[v4.1] 埋め込みテンソル (V, D) を行チャンクで読みながらINT4パックする。
+
+        単一キーで保存された巨大埋め込み (shard分割されていない形式) 用。
+        (_int4_from_shard_slice の埋め込み版)
+        """
+        from .quant4 import (_pick_group, pack_into_buffers, _PACK_CHUNK_ELEMS)
+        sl = fh.get_slice(key)
+        shape = sl.get_shape()
+        V, D = int(shape[0]), int(shape[1])
+        pad = D % 2
+        total = D + pad
+        g = _pick_group(total, group_size_)
+        ng = total // g
+        P = total // 2
+        packed = torch.empty(V, P, dtype=torch.uint8)
+        scale = torch.empty(V, ng, dtype=torch.float32)
+        rows = max(1, _PACK_CHUNK_ELEMS // max(1, D))
+        for r0 in range(0, V, rows):
+            r1 = min(V, r0 + rows)
+            t = sl[r0:r1]
+            pack_into_buffers(packed, scale, t, r0, g)
+            del t
+        return packed, scale, g, pad, V, D
 
     pending: dict[int, dict] = {}
 
@@ -1337,6 +1600,11 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         except Exception:
             pass
 
+    # [v4.1] 埋め込みshard分割の事前レイアウト確定 (ヘッダのみ読み取り。
+    # 対象が無ければ何も起こらない - 小さいshard分割テンソルは従来の
+    # cat経路のまま)
+    _emb_scan_shard_headers()
+
     for sf in shard_files:
         with safe_open(str(model_dir / sf), framework="pt") as fh:
             keys = list(fh.keys())
@@ -1360,6 +1628,25 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                             _place_int4_now(new_mod)
                         except Exception:
                             pass  # 変換失敗時は通常割当てへ
+                    elif (isinstance(mod, nn.Embedding)
+                          and any(mod is m for m in emb_int4_mods.values())):
+                        # [v4.1] 単一キーで保存された巨大埋め込み (shard分割
+                        # されていない形式): 行チャンクで読みながらINT4パック
+                        try:
+                            p, s, g, pad, V, D = _int4_embedding_from_shard_slice(
+                                fh, raw_key, group_size)
+                            from .quant4 import PackedInt4Embedding
+                            new_mod = PackedInt4Embedding.from_packed(
+                                p, s, g, pad, V, D, device=tgt_device,
+                                weight_dtype=tgt_dtype)
+                            setattr(holder, parts[-2], new_mod)
+                            n_swap += 1
+                            n_emb_int4 += 1
+                            swapped_bytes += new_mod.memory_bytes()
+                            swapped = True
+                            _place_int4_now(new_mod)
+                        except Exception:
+                            pass  # 変換失敗時は通常割当てへ
                 if not swapped and quant == "int4" and leaf in ("gate_up_proj", "down_proj"):
                     # [v13] 融合3D専門家: bf16実体を作る前にシャードから直接
                     # INT4パックする (bf16の保持待ち合わせを廃止)
@@ -1373,26 +1660,55 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                     t = fh.get_tensor(raw_key)
                     m_shard = _shard_re.match(key)
                     if m_shard:
-                        base_key = m_shard.group("base") + (m_shard.group("rest") or "")
-                        shard_groups.setdefault(base_key, {})[int(m_shard.group("idx"))] = t
-                        swapped = True
-                if not swapped and _conv_converters and key == raw_key:
-                    # [v4.0.0] 多鍵変換グループ (InklingのNVFP4専門家等):
-                    # チェックポイント独自命名の量子化テンソル群を変換
-                    # (脱量子化) してモデル側テンソルを得る。リネーム済みの
-                    # 鍵 (エイリアス経路) はここに来ない。
-                    if _try_conversion_group(raw_key, t):
-                        swapped = True
-                        del t
+                        # [v4.1] 巨大埋め込みのshard分割部分: 事前確保バッファへ
+                        # (INT4化対象はパック済みバッファへ直接パック。
+                        #  対象外は従来どおりshard_groupsへ貯めて後で連結)
+                        if _emb_prealloc_feed(m_shard.group("base"),
+                                              int(m_shard.group("idx")), t):
+                            swapped = True
+                            del t
+                        else:
+                            _pl = _emb_prealloc.get(m_shard.group("base"))
+                            if isinstance(_pl, dict) and _pl and _pl.get("filled", 0) > 0:
+                                # 一部Already書き込み済みの計画と衝突: ここで
+                                # 分割すると連結結果が欠損する (無音破損) ので
+                                # ストリーミングを中断して標準ロードへ投げる
+                                del t
+                                raise RuntimeError(
+                                    tr("emb_prealloc_conflict", key=key))
+                            base_key = m_shard.group("base") + (m_shard.group("rest") or "")
+                            shard_groups.setdefault(base_key, {})[int(m_shard.group("idx"))] = t
+                            swapped = True
                 if not swapped and quant == "int4":
                     # 分割形式の専門家テンソル (摂動対象でもstashして3D復元。
                     #   [v13] 1コンテナ分揃った時点で即時flush)
+                    # [v4.1] 多鍵変換グループよりも先に判定する。
+                    # qwen4_moe (Qwen4-35B-A3B) を save_pretrained で保存すると
+                    # 専門家は「experts.{e}.gate_proj/up_proj/down_proj.weight」
+                    # の分割形式になるが、transformersはこれらの鍵に対して
+                    # WeightConverter (gate_proj+up_proj → gate_up_proj) を持つ。
+                    # 従来の順序では変換グループが先に鍵を消費し、パターン単位
+                    # のstashが専門家ごとのテンソルを上書きして「最後の1専門家
+                    # だけ」の3Dテンソル (E=1) を作っていた (forwardが
+                    # "matrix batch sizes have to match"で失敗)。
+                    # _note_split_expert はコンテナのnum_expertsで完了判定する
+                    # 正しい経路のため、こちらを優先する (InklingのNVFP4鍵
+                    # (w13_weight等) は正規表現にマッチしないため影響なし)。
                     if _note_split_expert(key, t):
                         swapped = True
                 elif not swapped and not (leaf == "weight" and quant == "int4"):
                     # int4以外でも分割形式専門家は3D復元が必要
                     if _note_split_expert(key, t):
                         swapped = True
+                if not swapped and _conv_converters and key == raw_key:
+                    # [v4.0.0] 多鍵変換グループ (InklingのNVFP4専門家等):
+                    # チェックポイント独自命名の量子化テンソル群を変換
+                    # (脱量子化) してモデル側テンソルを得る。リネーム済みの
+                    # 鍵 (エイリアス経路) はここに来ない。
+                    # [v4.1] 分割形式専門家 (_note_split_expert) の後に判定。
+                    if _try_conversion_group(raw_key, t):
+                        swapped = True
+                        del t
                 if not swapped:
                     try:
                         _assign(key, t)
@@ -1429,6 +1745,38 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         except Exception as e:  # noqa: BLE001
             print(f"  shard reassembly failed for {base_key}: {type(e).__name__}")
         del shards
+
+    # [v4.1] 巨大埋め込みの事前確保バッファ完成処理:
+    #   - INT4化対象: パック済みバッファから PackedInt4Embedding を構築して
+    #     nn.Embedding を置き換える (bf16実体は一度も作らない)
+    #   - bf16保持対象 (大メモリ環境): 事前確保バッファをそのまま
+    #     weight へ割り当てる (部分保持 + cat の2倍ピークを回避)
+    # 未完成 (チェックポイント破損・スキャン漏れ等) の場合は何もせず meta を
+    # 残す → 下方のmeta_left検査で標準ロードへフォールバックする
+    # (部分適用は無音の値欠損を起こすため、決して行わない)。
+    for plan in list(_emb_prealloc.values()):
+        if not isinstance(plan, dict) or not plan:
+            continue
+        complete = (plan["total_rows"] == plan["V"]
+                    and plan["filled"] >= plan["total_rows"])
+        try:
+            if not complete:
+                plan["buf"] = None
+                plan["packed"] = None
+                plan["scale"] = None
+                continue
+            if plan["kind"] == "int4":
+                _build_packed_embedding(plan)
+            else:
+                mod = _walk(plan["mod_path"].split("."))
+                if isinstance(mod, nn.Embedding):
+                    mod.weight = torch.nn.Parameter(
+                        plan["buf"].to(tgt_device), requires_grad=False)
+                    plan["buf"] = None
+        except Exception:
+            plan["buf"] = None
+            plan["packed"] = None
+            plan["scale"] = None
 
     # 未完成/未処理の専門家stashを解決する
     _flush_pending_experts()
@@ -1509,6 +1857,7 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         "quant": quant, "n_int4_modules": n_swap,
         "int4_weight_bytes": swapped_bytes,
         "fused_int4_auto": n_fused_dropped,   # [v13] メモリ自動調整で除外した融合専門家数
+        "n_emb_int4": n_emb_int4,   # [v4.1] INT4化した巨大埋め込み数
         "n_target_modules": sum(len(m) for c in registry.components
                                 for m in registry.map[c].values()),
         "offload_load": (load_device is not None and load_device != device),  # [v16]
@@ -1517,7 +1866,9 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     gc.collect()
     malloc_trim()
     install_lm_head_contiguity_guard(model)
-    print(tr("stream_done", n=n_swap, gb=swapped_bytes / (1024 ** 3)))
+    _emb_note = (f" / INT4-quantized huge embedding tables: {n_emb_int4}"
+                 if n_emb_int4 else "")
+    print(tr("stream_done", n=n_swap, gb=swapped_bytes / (1024 ** 3)) + _emb_note)
     return model, registry, info
 
 

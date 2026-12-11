@@ -92,6 +92,20 @@ _CATALOG: dict[str, dict[str, str]] = {
                "空きは{avail:.1f}GBしかありません。専門家をINT4化し、attention/共有専門家のみを"
                "摂動します (対象から除外した専門家ブロック: {n})。メモリが十分な環境では"
                "従来どおり専門家も摂動対象になります。")},
+    "emb_int4_auto": {
+        "en": ("  [Memory auto-adjust] {n} huge embedding table(s) ({gb:.1f}GB in bf16, "
+               "e.g. the PLE n-gram embeddings of Qwen4-35B-A3B) cannot be kept in bf16 "
+               "with {avail:.1f}GB free - loading them as INT4 with on-the-fly row "
+               "dequantization. Perturbation targets and lm_head are unaffected."),
+        "jp": ("  [メモリ自動調整] 巨大な埋め込みテーブル {n}件 (bf16で{gb:.1f}GB。"
+               "Qwen4-35B-A3BのPLE n-gram埋め込み等) は空き{avail:.1f}GBではbf16のまま"
+               "保持できません - INT4で読み込み、参照時に行単位の復号を行います。"
+               "摂動対象・lm_headには影響しません。")},
+    "emb_prealloc_conflict": {
+        "en": ("Shard-part layout conflict for a huge embedding table (key: {key}). "
+               "Falling back to the standard loader."),
+        "jp": ("巨大埋め込みテーブルのシャード分割レイアウトが競合しました (キー: {key})。"
+               "標準ロードへフォールバックします。")},
     "stream_fallback": {"en": "  Falling back to standard loading (watch memory)",
                         "jp": "  一括読み込みへフォールバックします (メモリに注意してください)"},
     "stream_meta_left": {"en": "{n} parameters still unassigned after streaming load (e.g. {ex}) - falling back to standard load.",
