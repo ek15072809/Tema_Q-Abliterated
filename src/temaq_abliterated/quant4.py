@@ -941,16 +941,26 @@ class PackedInt4FusedExperts(nn.Module):
     参照実装と同一の forward(hidden_states, top_k_index, top_k_weights)
     を提供する (ルーティング数値は完全一致)。
 
+    [v5] 非ゲート専門家 (NemotronHExperts: nemotron_h系) 対応:
+    NemotronHの専門家は SwiGLU (gate×up) ではなく「up→act→down」の
+    非ゲートMLP (relu²) で、融合3Dテンソルは ``up_proj`` / ``down_proj``
+    のペアで保存される。gated=False のとき up 側のチャンク分割をせず
+    act(up) をそのまま下流へ流す (NemotronHExperts.forward と同一)。
+
     脱量子化は専門家スライス単位で行い、PackedInt4Linearと共通のLRU
     予算 (_WSTATE) に乗せる。摂動対象 (mlp_down) に指定された専門家は
     置換されないため、摂動経路がINT4の影響を受けることはない。
     """
 
     def __init__(self, gate_up: torch.Tensor, down: torch.Tensor, act_fn,
-                 group_size: int = DEFAULT_GROUP_SIZE, device: str | None = None):
+                 group_size: int = DEFAULT_GROUP_SIZE, device: str | None = None,
+                 gated: bool = True):
         super().__init__()
         self.num_experts = int(gate_up.shape[0])
         self.act_fn = act_fn
+        # [v5] gated=False: gateを持たない専門家 (NemotronH系の up_projのみ)。
+        # gate_upテンソルは単純なup射影として扱う。
+        self.gated = bool(gated)
         self.gu_out = int(gate_up.shape[1])          # 2 * intermediate
         self.gu_in = int(gate_up.shape[2])           # hidden
         self.dn_out = int(down.shape[1])             # hidden
@@ -974,11 +984,12 @@ class PackedInt4FusedExperts(nn.Module):
     @classmethod
     def from_packed(cls, gu_packed, gu_scale, gu_group, gu_pad, gu_out, gu_in,
                     dn_packed, dn_scale, dn_group, dn_pad, dn_out, dn_in,
-                    num_experts, act_fn, device=None):
+                    num_experts, act_fn, device=None, gated: bool = True):
         """[v13] パック済みバッファから直接構築する (bf16実体を経由しない)。
 
         巨大MoEのストリーミング読み込みで、融合3Dテンソル (gate_up_proj /
-        down_proj) をシャードから読みながら即座にINT4パックするために使う。
+        down_proj — [v5] NemotronH系では up_proj / down_proj) をシャードか
+        ら読みながら即座にINT4パックするために使う。
         __init__ と異なり bf16 の [E, out, in] 実体を一切作らないため、
         ピークメモリはパック済みバッファ分だけになる。
         """
@@ -987,6 +998,7 @@ class PackedInt4FusedExperts(nn.Module):
         dev = device or gu_packed.device
         obj.num_experts = int(num_experts)
         obj.act_fn = act_fn
+        obj.gated = bool(gated)
         obj.gu_out, obj.gu_in = int(gu_out), int(gu_in)
         obj.dn_out, obj.dn_in = int(dn_out), int(dn_in)
         obj.gu_packed, obj.gu_scale = gu_packed.to(dev), gu_scale.to(dev)
@@ -1185,8 +1197,14 @@ class PackedInt4FusedExperts(nn.Module):
             # [v16] オフロード時は専門家スライスを計算デバイス上で復号する
             wgu = self._slice("gu", expert_idx, dt, dev=hidden_states.device)
             wdn = self._slice("dn", expert_idx, dt, dev=hidden_states.device)
-            gate, up = torch.nn.functional.linear(current_state, wgu).chunk(2, dim=-1)
-            current_hidden_states = self.act_fn(gate) * up
+            if self.gated:
+                gate, up = torch.nn.functional.linear(current_state, wgu).chunk(2, dim=-1)
+                current_hidden_states = self.act_fn(gate) * up
+            else:
+                # [v5] 非ゲート専門家 (NemotronH系): up→act→down のみ
+                # (NemotronHExperts.forward と同一の計算)。
+                current_hidden_states = self.act_fn(
+                    torch.nn.functional.linear(current_state, wgu))
             current_hidden_states = torch.nn.functional.linear(current_hidden_states, wdn)
             current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
             final_hidden_states.index_add_(
@@ -1204,6 +1222,16 @@ def swap_fused_experts_with_int4(model: nn.Module, keep_ids: set[int],
     entries = list(model.named_modules())
     for path, mod in entries:
         gu = getattr(mod, "gate_up_proj", None)
+        gated = True
+        if not torch.is_tensor(gu):
+            # [v5] 非ゲート融合専門家 (NemotronHExperts / nemotron_h系):
+            # gate_up_proj を持たず up_proj / down_proj の3Dペア。
+            # gate_proj を持つ場合 (gate・up分割格納のモデル) は誤変換防止のため
+            # 対象外のままにする。
+            up = getattr(mod, "up_proj", None)
+            has_gate = torch.is_tensor(getattr(mod, "gate_proj", None))
+            if torch.is_tensor(up) and not has_gate:
+                gu, gated = up, False
         dn = getattr(mod, "down_proj", None)
         if (not torch.is_tensor(gu) or gu.dim() != 3
                 or not torch.is_tensor(dn) or dn.dim() != 3):
@@ -1215,7 +1243,8 @@ def swap_fused_experts_with_int4(model: nn.Module, keep_ids: set[int],
         for p in parts[:-1]:
             parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
         try:
-            new_mod = PackedInt4FusedExperts(gu.data, dn.data, mod.act_fn, device=device)
+            new_mod = PackedInt4FusedExperts(gu.data, dn.data, mod.act_fn,
+                                             device=device, gated=gated)
             setattr(parent, parts[-1], new_mod)
             n_swap += 1
             n_bytes += new_mod.memory_bytes()

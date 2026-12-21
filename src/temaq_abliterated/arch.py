@@ -26,6 +26,15 @@
   - ``feed_forward.experts`` が融合3Dコンテナの場合 (Lfm2Moe:
     LFM2.5-24B-A2B 等)。従来の mlp.experts と同様に3D摂動を適用する
 
+[v5] 追加対応 (Nemotron-Labs-Cascade-3-30B-A3B / nemotron_h系):
+  - NemotronH系 (NemotronHBlock) は「レイヤ種別ごとの実装 (Mamba2 /
+    全注意 / MLP / MoE) がすべて単一 ``mixer`` 属性」に格納される構造を持ち、
+    self_attn / mlp / feed_forward を持たない。ため、self_attn が無い
+    レイヤでは ``mixer`` を出力射影プローブの代替ホストに、mlp が無い
+    レイヤでは ``mixer`` をMLP下流射影プローブの代替ホストにする
+    (フォールバックは該当属性が「無い」ときだけ効くため、既存アーキ
+    テクチャの挙動は一切変わらない)。
+
 対象モジュールは TargetModule で表現する:
   module     = 体重を持つモジュール (nn.Linear または専門家コンテナ)
   weight_attr= "weight" (nn.Linear) / "down_proj" (融合専門家)
@@ -152,6 +161,13 @@ def get_layer_components(layer: nn.Module) -> dict[str, list[TargetModule]]:
 
     # --- attention出力射影 ---
     sa = getattr(layer, "self_attn", None)
+    if sa is None:
+        # [v5] NemotronH系 (NemotronHBlock): 全レイヤ種別 (Mamba2・全注意・
+        # MoE・MLP) の実装が単一 mixer 属性に入る。self_attn を持たない
+        # レイヤは mixer をプローブする (attention は o_proj、線形注意
+        # (Mamba2) は out_proj → いずれも残差ストリームへの出力射影)。
+        # self_attn を持つ既存アーキテクチャでは本フォールバックは無効。
+        sa = getattr(layer, "mixer", None)
     if sa is not None:
         _try_add(modules, "attn_out", getattr(sa, "o_proj", None))
         _try_add(modules, "attn_out", getattr(sa, "out_proj", None))
@@ -177,12 +193,27 @@ def get_layer_components(layer: nn.Module) -> dict[str, list[TargetModule]]:
 
     # --- MLP下流射影 ---
     mlp = getattr(layer, "mlp", None)
+    if mlp is None:
+        # [v5] NemotronH系 (NemotronHBlock): MoE/MLPも mixer に入る
+        # (NemotronHMoE: experts=融合3D専門家 + shared_experts、
+        # NemotronHMLP: up/down_proj)。mlp を持たないレイヤは mixer を
+        # プローブする (attention/mamba の mixer は down_proj・experts を
+        # 持たないため何も登録しない)。mlp を持つ既存アーキテクチャでは
+        # 本フォールバックは無効。
+        mlp = getattr(layer, "mixer", None)
     if mlp is not None:
         _try_add(modules, "mlp_down", getattr(mlp, "down_proj", None))
+        # [v5] Mistral系の命名 (w2 = 下流射影): HF変換 (mistralorig) 後の
+        # mistral実装やMistral系リモートコード実装で dense MLP が w1/w2/w3
+        # の名前を持つ場合に対応 (feed_forward.w2 と同様の役割)。
+        _try_add(modules, "mlp_down", getattr(mlp, "w2", None))
         # 共有専門家 (Qwen4Exp: 標準MLP構造の shared_expert)
         _try_add(modules, "mlp_down", getattr(getattr(mlp, "shared_expert", None), "down_proj", None))
         # [v11] 共有専門家 (DeepSeek V3/V4系: 複数形 shared_experts)
         _try_add(modules, "mlp_down", getattr(getattr(mlp, "shared_experts", None), "down_proj", None))
+        # [v5] Mistral系共有専門家 (Mistral 5系: w1/w2命名。mistralorig変換後の
+        # 実装が w2 を使う場合に備える)
+        _try_add(modules, "mlp_down", getattr(getattr(mlp, "shared_experts", None), "w2", None))
         experts = getattr(mlp, "experts", None)
         if experts is not None:
             fused_attr = _detect_fused_experts(experts)
@@ -349,8 +380,9 @@ def revalidate_targets(model: nn.Module, registry: "ComponentRegistry") -> int:
         layer = registry.layers[li]
         mlp = getattr(layer, "mlp", None)
         # Qwen3.5等: mlp.experts / (Gemma4-MoE: layer.experts) /
-        # (Lfm2Moe: feed_forward.experts)
+        # (Lfm2Moe: feed_forward.experts) / [v5] (NemotronH系: mixer.experts)
         containers = [mlp]
+        containers.append(getattr(layer, "mixer", None))
         containers.append(layer)
         for host in containers:
             if host is None:

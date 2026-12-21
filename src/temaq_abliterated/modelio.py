@@ -49,9 +49,39 @@ SIDECAR_NAMES = [
 
 
 def is_local_model(path_str: str) -> bool:
-    """ローカルディレクトリとして有効なモデルかどうか。"""
+    """ローカルディレクトリとして有効なモデルかどうか。
+
+    [v5] Mistralオリジナル配布形式 (params.json + consolidated-*.safetensors)
+    のディレクトリも「ローカルモデル」として受け付け (読み込み前に
+    mistralorig でHF形式へ変換される)。
+    """
     p = Path(path_str)
-    return p.is_dir() and (p / "config.json").exists()
+    if not p.is_dir():
+        return False
+    if (p / "config.json").exists():
+        return True
+    from .mistralorig import is_mistral_original
+    return is_mistral_original(p)
+
+
+def _maybe_convert_mistral_original(model_dir: Path) -> Path:
+    """[v5] Mistralオリジナル形式をHF形式へ変換する (該当しない場合は素通り)。
+
+    変換先: 元ディレクトリの隣 「<名前>-hf」(既にあれば再利用)。
+    元モデルは一切変更しない。戻り値: 読み込みに使うべきディレクトリ。
+    """
+    from . import mistralorig
+    if not mistralorig.is_mistral_original(model_dir):
+        return model_dir
+    print(tr("mistralorig_detected"))
+    out_dir = model_dir.parent / (model_dir.name + "-hf")
+    if (out_dir / "config.json").exists():
+        print(tr("mistralorig_reuse", dst=str(out_dir)))
+    else:
+        print(tr("mistralorig_converting", src=str(model_dir), dst=str(out_dir)))
+        mistralorig.convert_mistral_original(model_dir, out_dir)
+    mistralorig.ensure_loadable_model(out_dir)
+    return out_dir
 
 
 def resolve_model_dir(model_ref: str, cache_root: Path) -> Path:
@@ -59,9 +89,11 @@ def resolve_model_dir(model_ref: str, cache_root: Path) -> Path:
 
     HFリポジトリIDの場合はすべてのファイルを <cache_root>/hub/<repo> へダウンロードする
     (条件⑪: キャッシュはプロジェクトフォルダ内に集約)。
+    [v5] 解決結果が Mistralオリジナル形式 (NemoChonk系) の場合は
+    HF形式へ変換した隣ディレクトリを返す (変換は初回のみ)。
     """
     if is_local_model(model_ref):
-        return Path(model_ref)
+        return _maybe_convert_mistral_original(Path(model_ref))
 
     # HuggingFaceリポジトリIDとして扱う
     try:
@@ -84,7 +116,7 @@ def resolve_model_dir(model_ref: str, cache_root: Path) -> Path:
         allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model", "*.jinja",
                         "*.py", "README.md", "LICENSE", "LICENSE.md", "LICENSE.txt"],
     )
-    return Path(path)
+    return _maybe_convert_mistral_original(Path(path))
 
 
 def _needs_remote_code(model_dir: Path) -> bool:
@@ -152,8 +184,13 @@ def _apply_remote_code_compat(model_dir: Path):
 
     本関数は auto_map からモデルクラスを解決し、(1) を list→dict 変換、
     (2) をモジュール名前空間のラップで吸収する。変換が不要な形式
-    (5.x向けリモートコード等) の場合は何も変更しない。どの段階の失敗も
-    例外を投げず (既存の読み込み経路を最優先)、解決したクラスを返す。
+    (5.x向けリモートコード等) の場合は何も変更しない。
+
+    [v5.0.1] 戻り値を (クラス, エラー) に変更した: リモートコード自体の
+    読み込み (依存解決) に失敗した場合 (例: nemotron_h系リモートコードの
+    mamba-ssm必須 ImportError) はエラーを投げず (cls=None, err=例外) を
+    返し、呼び出し側がネイティブ実装へのフォールバックを判断できる
+    ようにする。auto_map にモデル参照が無い場合は (None, None)。
     """
     try:
         model_dir = Path(model_dir)
@@ -166,16 +203,23 @@ def _apply_remote_code_compat(model_dir: Path):
                 ref = auto_map[key]
                 break
         if not ref:
-            return None
+            return None, None
         from transformers.dynamic_module_utils import get_class_from_dynamic_module
         try:
             model_cls = get_class_from_dynamic_module(
                 ref, str(model_dir), trust_remote_code=True)
         except TypeError:
             # 古いtransformers (4.x) は trust_remote_code 引数を持たない
-            model_cls = get_class_from_dynamic_module(ref, str(model_dir))
-    except Exception:
-        return None
+            try:
+                model_cls = get_class_from_dynamic_module(ref, str(model_dir))
+            except Exception as e:  # noqa: BLE001
+                return None, e
+        except Exception as e:  # noqa: BLE001
+            # [v5.0.1] リモートコードの読み込み失敗 (mamba-ssm等の依存不足
+            # ImportError を含む) を上位へ報告する
+            return None, e
+    except Exception as e:  # noqa: BLE001
+        return None, e
 
     # (1) _tied_weights_keys: 4.x形式 (list) → 5.x形式 (dict, 実行時展開)
     try:
@@ -228,7 +272,45 @@ def _apply_remote_code_compat(model_dir: Path):
         _patch_remote_cache_kwarg_collision(model_cls)
     except Exception:
         pass
-    return model_cls
+    return model_cls, None
+
+
+def _native_config_fallback(model_dir: Path):
+    """[v5.0.1] リモートコード (auto_map) が現在の環境で読み込めないモデルを
+    transformers内蔵 (ネイティブ) 実装の設定で読み直す。
+
+    背景: nemotron_h系 (Nemotron-Labs-Cascade-3等) のリポジトリは実装を
+    リモートコード (modeling_nemotron_h.py) として配布しており、その冒頭は
+    ``mamba-ssm`` を無条件で要求する (ImportError)。mamba-ssm非導入環境
+    (Windows・CPU環境等) ではfrom_config/from_pretrainedの両方が必ず
+    失敗する。transformers 5.xはネイティブ実装を内蔵しており、Mamba2層も
+    mamba-ssm無しで動く (PyTorch実装に自動フォールバック) ため、設定
+    (config.json) だけネイティブ側で読み直せば全機能が利用できる。
+
+    リモートコードの設定クラス (4.x系) は ``layers_block_type`` を旧命名
+    ("mamba"/"attention") で返すため、ネイティブ実装に渡すと
+    ``MIXER_TYPES['mamba']`` の KeyError になる。ネイティブ設定クラスは
+    同じconfig.jsonの ``hybrid_override_pattern`` を新命名
+    ("linear_attention"/"full_attention") に変換するため、本関数の戻り値を
+    使えばネイティブ実装を正しく構築できる。
+
+    戻り値: ネイティブ設定 (auto_map除去済み)。当該 model_type のネイティブ
+    実装が存在しない (古いtransformers等) 場合は None (従来どおりリモート
+    経路のエラーとして扱われる)。
+    """
+    try:
+        from transformers import AutoConfig
+        cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=False)
+        # from_config / from_pretrained が auto_map 経由でリモート実装を
+        # 解決し直さないように確実に外す (リモート読み込み失敗の無限再試行
+        # 防止。config.json自体は変更しない)。
+        try:
+            cfg.auto_map = {}
+        except Exception:
+            pass
+        return cfg
+    except Exception:
+        return None
 
 
 def _patch_remote_cache_kwarg_collision(model_cls) -> int:
@@ -481,9 +563,35 @@ def load_model(model_dir: Path, env: EnvReport, eval_dtype: str, device: str) ->
     # [v11.1] auto_map (リモートコード) モデルは読み込み前に互換シムを適用する
     # (transformers 4.x向けリモートコードを5.x環境でも読めるようにする)
     trust_rc = _needs_remote_code(model_dir)
+    remote_err = None
     if trust_rc:
         print(tr("model_remote_code"))
-        _apply_remote_code_compat(model_dir)
+        _remote_cls, remote_err = _apply_remote_code_compat(model_dir)
+    if trust_rc and _remote_cls is None and remote_err is not None \
+            and _native_config_fallback(model_dir) is not None:
+        # [v5.0.1] リモートコード自体が読み込めない (mamba-ssm等の依存不足)
+        # 場合、from_pretrained は全dtype候補で同一のImportErrorで必ず失敗する。
+        # transformers内蔵実装で読めるモデルなら、自前のテンソル割当て経路
+        # (ストリーミングローダの量子化なしモード) で一括読みする —
+        # この経路はチェックポイント鍵のルート接頭辞差し替え (nemotron_h系の
+        # NeMo形式 backbone.* → ネイティブ実装の model.*) にも対応しており、
+        # from_pretrained (鍵名は解決しない) では代替できない。
+        print(tr("model_remote_broken", etype=type(remote_err).__name__,
+                 e=remote_err))
+        last_error: Exception | None = None
+        model = None
+        for dt in candidates:
+            try:
+                model, _reg, _info = load_model_streamed(
+                    model_dir, env, device, quant="none", dtype=dt, verify=True)
+                print(tr("model_loaded_dtype", dt=dt,
+                          n=sum(p.numel() for p in model.parameters()) / 1e9))
+                return model
+            except Exception as e:  # noqa: BLE001
+                last_error = e
+                print(tr("model_load_fail_dtype", dt=dt, etype=type(e).__name__, e=e))
+                model = None
+        raise RuntimeError(tr("model_load_all_fail", last=last_error))
     last_error: Exception | None = None
     for dt in candidates:
         try:
@@ -632,7 +740,9 @@ def fused_target_bytes(model: nn.Module, registry, components: str = "both") -> 
             for tm in tms:
                 if tm.fused and id(tm.module) not in seen:
                     seen.add(id(tm.module))
-                    for attr in ("gate_up_proj", "down_proj"):
+                    # [v5] "up_proj" 追加: NemotronH系 (nemotron_h) の非ゲート
+                    # 融合専門家 (gate_up_proj を持たず up_proj/down_proj のペア)。
+                    for attr in ("gate_up_proj", "down_proj", "up_proj"):
                         t = getattr(tm.module, attr, None)
                         if torch.is_tensor(t):
                             total += t.numel() * t.element_size()
@@ -863,12 +973,28 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     # [v11] auto_map (リモートコード) を持つモデルはtrust_remote_codeで読む
     trust_rc = _needs_remote_code(model_dir)
     remote_cls = None
+    remote_err = None
     if trust_rc:
         print(tr("model_remote_code"))
         # [v11.1] transformers 4.x向けリモートコードを現在のtransformersで
         # 読めるようにする互換シム (5.xでの読み込み・forward失敗を修正)
-        remote_cls = _apply_remote_code_compat(model_dir)
-    cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
+        remote_cls, remote_err = _apply_remote_code_compat(model_dir)
+    cfg = None
+    if remote_cls is None and remote_err is not None:
+        # [v5.0.1] リモートコード自体が現在の環境で読み込めない (mamba-ssm等の
+        # 依存不足) 場合: transformers内蔵のネイティブ実装の設定で読み直す。
+        # 例 nemotron_h系はリモートコードが mamba-ssm を必須要求するため
+        # 非導入環境では必ずImportErrorになる。ネイティブ実装は mamba-ssm
+        # 無しで動作 (PyTorch実装) し、同じconfig.jsonから設定を構築できる。
+        native_cfg = _native_config_fallback(model_dir)
+        if native_cfg is not None:
+            print(tr("model_remote_broken", etype=type(remote_err).__name__,
+                     e=remote_err))
+            cfg = native_cfg
+            trust_rc = False   # ネイティブ実装で構築する
+            remote_cls = None
+    if cfg is None:
+        cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
 
     # --- 1) 骨組みをメタパラメータで構築 (バッファは実テンソル) ---
     # [v4.0.0] default_dtype=tgt_dtype: from_pretrained(dtype=...) と同じ
@@ -1146,6 +1272,21 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
 
     pending: dict[int, dict] = {}
 
+    def _nongated_experts_container(container) -> bool:
+        """[v5] 非ゲート融合専門家コンテナ (NemotronHExperts / nemotron_h系) か。
+
+        gate_up_proj (ゲート連結型) も gate_proj (ゲート分割型) も持たず
+        up_proj / down_proj の3Dペアだけを格納するコンテナ。チェックポイント
+        の分割形式は「up_proj単独」でup側が完結する (save_pretrainedの出力書式)。
+        """
+        try:
+            up = getattr(container, "up_proj", None)
+            return (torch.is_tensor(up) and up.dim() == 3
+                    and not torch.is_tensor(getattr(container, "gate_up_proj", None))
+                    and not torch.is_tensor(getattr(container, "gate_proj", None)))
+        except Exception:
+            return False
+
     def _split_experts_complete(stash: dict, E: int) -> bool:
         """[v13] 分割形式の専門家stashが全専門家分揃ったか (即時flushの判定)。
 
@@ -1156,6 +1297,13 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
             return False
         t0 = tensors.get(0, {})
         dn_name = "down_proj" if "down_proj" in t0 else "w2"
+        # [v5] 非ゲート専門家 (NemotronH系): up側は up_proj 単独で完結
+        if _nongated_experts_container(stash.get("container")):
+            for e in range(E):
+                td = tensors.get(e)
+                if not td or dn_name not in td or "up_proj" not in td:
+                    return False
+            return True
         for e in range(E):
             td = tensors.get(e)
             if not td or dn_name not in td:
@@ -1184,6 +1332,22 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
             return False
         base_parts = m.group("base").split(".")
         holder = _walk(base_parts)
+        if holder is None and _conv_renamings:
+            # [v5] チェックポイント名がモデル木の名前と異なる場合
+            # (nemotron_h系: backbone.* → model.* リネーム) は、リネーム後の
+            # 基部でもう一度走査する。これがないと変換グループ経路に落ち、
+            # パターン単位のstashが専門家ごとのテンソルを上書きして
+            # 「最後の1専門家だけ」の3Dテンソル (E=1) を作る (v4.1.0と同一
+            # の不具合: forwardが "matrix batch sizes have to match" で失敗)。
+            try:
+                renamed_base, _r_matched = _renamed_and_conv(m.group("base"))
+                if renamed_base and renamed_base != m.group("base"):
+                    holder = _walk(renamed_base.split("."))
+                    if holder is not None:
+                        # 復元 (flush) はリネーム後の基部で行う
+                        base_parts = renamed_base.split(".")
+            except Exception:
+                holder = None
         container = getattr(holder, "experts", None) if holder is not None else None
         if (container is None or not isinstance(container, nn.Module)
                 or not getattr(container, "num_experts", None)):
@@ -1232,15 +1396,24 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 dn_name = "down_proj" if "down_proj" in t0 else "w2"
                 have_down = all(e in tensors and dn_name in tensors[e]
                                 for e in range(E))
-                have_gu = all(
-                    e in tensors and (("gate_proj" in tensors[e] and "up_proj" in tensors[e])
-                                      or "gate_up_proj" in tensors[e]
-                                      or ("w1" in tensors[e] and "w3" in tensors[e]))
-                    for e in range(E))
+                # [v5] 非ゲート専門家 (NemotronH系): up側は up_proj 単独で完結
+                nongated = _nongated_experts_container(container)
+                if nongated:
+                    have_gu = all(e in tensors and "up_proj" in tensors[e]
+                                  for e in range(E))
+                else:
+                    have_gu = all(
+                        e in tensors and (("gate_proj" in tensors[e] and "up_proj" in tensors[e])
+                                          or "gate_up_proj" in tensors[e]
+                                          or ("w1" in tensors[e] and "w3" in tensors[e]))
+                        for e in range(E))
                 if not (have_down and have_gu):
                     raise RuntimeError("incomplete split-expert tensors")
                 dn = _stack_split(tensors, dn_name, E)
-                if "gate_up_proj" in tensors[0]:
+                if nongated:
+                    # [v5] up側の3D属性は up_proj (gate_up_proj ではない)
+                    gu = _stack_split(tensors, "up_proj", E)
+                elif "gate_up_proj" in tensors[0]:
                     gu = _stack_split(tensors, "gate_up_proj", E)
                 elif "gate_proj" in tensors[0]:
                     gu = torch.stack([
@@ -1254,14 +1427,17 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 if quant == "int4" and id(container) not in keep:
                     from .quant4 import PackedInt4FusedExperts
                     new_mod = PackedInt4FusedExperts(gu, dn, container.act_fn,
-                                                     device=tgt_device)
+                                                     device=tgt_device,
+                                                     gated=not nongated)
                     setattr(holder, stash["name"], new_mod)
                     n_swap += 1
                     swapped_bytes += new_mod.memory_bytes()
                     _place_int4_now(new_mod)
                 else:
+                    # [v5] 非ゲートの復元先属性は up_proj (NemotronHExperts)
+                    up_attr = "up_proj" if nongated else "gate_up_proj"
                     pdt = None
-                    for attr, val in (("down_proj", dn), ("gate_up_proj", gu)):
+                    for attr, val in (("down_proj", dn), (up_attr, gu)):
                         cur = getattr(container, attr, None)
                         dt = cur.dtype if torch.is_tensor(cur) else None
                         pdt = pdt or dt
@@ -1322,14 +1498,19 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         nonlocal n_swap, swapped_bytes
         try:
             from .quant4 import PackedInt4FusedExperts
-            gp, gs, gg, gpad = stash["packed"]["gate_up_proj"]
+            # [v5] up側テンソル名: ゲート融合型 (Qwen4Exp等) は gate_up_proj、
+            # 非ゲート型 (NemotronH系) は up_proj。
+            gu_key = ("gate_up_proj" if "gate_up_proj" in stash["packed"]
+                      else "up_proj")
+            gated = (gu_key == "gate_up_proj")
+            gp, gs, gg, gpad = stash["packed"][gu_key]
             dp, ds, dg, dpad = stash["packed"]["down_proj"]
-            gu_out, gu_in = stash["dims"]["gate_up_proj"]
+            gu_out, gu_in = stash["dims"][gu_key]
             dn_out, dn_in = stash["dims"]["down_proj"]
             new_mod = PackedInt4FusedExperts.from_packed(
                 gp, gs, gg, gpad, gu_out, gu_in,
                 dp, ds, dg, dpad, dn_out, dn_in,
-                mod.num_experts, mod.act_fn, device=tgt_device)
+                mod.num_experts, mod.act_fn, device=tgt_device, gated=gated)
             setattr(holder, name, new_mod)
             n_swap += 1
             swapped_bytes += new_mod.memory_bytes()
@@ -1358,7 +1539,9 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         parts = (walk_key or key).split(".")
         if quant != "int4" or len(parts) < 3:
             return False
-        if parts[-1] not in ("gate_up_proj", "down_proj"):
+        # [v5] "up_proj" 追加: NemotronH系の非ゲート融合専門家
+        # (gate_up_proj の代わりに up_proj の3Dベア)。
+        if parts[-1] not in ("gate_up_proj", "down_proj", "up_proj"):
             return False
         holder = _walk(parts[:-2])
         mod = getattr(holder, parts[-2], None) if holder is not None else None
@@ -1476,6 +1659,37 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         except Exception:
             return key, None
 
+    # [v5.0.1] ルート接頭辞の異なるチェックポイント対応。nemotron_h系のNeMo形式
+    # チェックポイントはルートが ``backbone.*`` (backbone.embeddings.weight /
+    # backbone.layers.N.mixer.*) だが、transformers内蔵のネイティブ実装のモデル木は
+    # ルートが ``model.*`` になる (リモートコード読み込みならリモート実装側が
+    # backbone.* を持つため鍵名が一致する。ネイティブフォールバック読み込みで
+    # 初めてこの差が現れる)。nemotron_hはtransformersの変換マッピング
+    # (backbone→model の WeightRenaming) を持たないため、自前で差し替える。
+    #
+    # 安全性: 第1セグメントがモデル木のルートに「存在する」鍵は一切変更しない
+    # (= 既存アーキテクチャの挙動は完全に不変)。存在しない場合だけ、第2セグ
+    # メント直下を持つ別ルートへ差し替える (元の鍵は anyway 未割当てで落ちる)。
+    _root_children: dict[str, nn.Module] = dict(model.named_children())
+    _root_alias_memo: dict[str, str] = {}
+
+    def _root_prefix_alias(key: str) -> str:
+        """チェックポイント鍵のルート接頭辞をモデル木に存在する根へ差し替える。"""
+        if key in _root_alias_memo:
+            return _root_alias_memo[key]
+        out = key
+        try:
+            seg = key.split(".")
+            if len(seg) >= 2 and seg[0] not in _root_children:
+                for _rn, _rc in _root_children.items():
+                    if hasattr(_rc, seg[1]):
+                        out = _rn + key[len(seg[0]):]
+                        break
+        except Exception:
+            out = key
+        _root_alias_memo[key] = out
+        return out
+
     def _resolve_key_alias(key: str) -> str:
         """チェックポイント鍵を変換マッピングでモデル側の名前へ替える。
 
@@ -1483,15 +1697,17 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         鍵 (多鍵変換: InklingのNVFP4専門家グループ等) はここでは変換しない
         (リネームが量子化テンソルを誤った経路へ流すことを防ぐため、変換器の
         source pattern に触れた鍵は _try_conversion_group へ回す)。
+        [v5.0.1] 変換マッピングで解決しなかった鍵は、ルート接頭辞差し替え
+        (backbone.* → model.*) のフォールバックを試す。
         """
         if not _conv_renamings and not _conv_converters:
-            return key
+            return _root_prefix_alias(key)
         try:
             renamed, matched = _renamed_and_conv(key)
             if matched is not None:
                 return key   # 変換器グループの鍵: 生のまま渡す
             if renamed == key:
-                return key
+                return _root_prefix_alias(key)
             # 変換後の名前がモデル木に存在するか (meta骨組み上で確認)
             try:
                 model.get_parameter(renamed)
@@ -1573,7 +1789,10 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         生割当て (評価dtypeへ鋳直し) へ流す。
         """
         leaf = full_name.split(".")[-1]
-        if tensor.dim() == 3 and quant == "int4" and leaf in ("gate_up_proj", "down_proj"):
+        # [v5] "up_proj" 追加: NemotronH系の非ゲート融合専門家 (up_proj/
+        # down_proj の3Dペア)。gated判定は _flush_fused_packed 側で行う。
+        if tensor.dim() == 3 and quant == "int4" \
+                and leaf in ("gate_up_proj", "down_proj", "up_proj"):
             parts = full_name.split(".")
             holder = _walk(parts[:-2])
             mod = getattr(holder, parts[-2], None) if holder is not None else None
@@ -1647,10 +1866,12 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                             _place_int4_now(new_mod)
                         except Exception:
                             pass  # 変換失敗時は通常割当てへ
-                if not swapped and quant == "int4" and leaf in ("gate_up_proj", "down_proj"):
+                if not swapped and quant == "int4" \
+                        and leaf in ("gate_up_proj", "down_proj", "up_proj"):
                     # [v13] 融合3D専門家: bf16実体を作る前にシャードから直接
                     # INT4パックする (bf16の保持待ち合わせを廃止)
                     # [v4.0.0] 読み取りは素の鍵名・木探索は変換後名で行う
+                    # [v5] up_proj (NemotronH系の非ゲート専門家) も同じ経路で扱う
                     try:
                         if _try_fused_experts_packed(fh, raw_key, walk_key=key):
                             swapped = True
