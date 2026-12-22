@@ -61,6 +61,12 @@ _CATALOG: dict[str, dict[str, str]] = {
     "model_remote_code": {
         "en": "  Remote code detected in config.json (auto_map) - loading with trust_remote_code=True.",
         "jp": "  config.jsonにリモートコード (auto_map) を検出しました。trust_remote_code=True で読み込みます。"},
+    "model_remote_broken": {
+        "en": ("  Remote code could not be imported ({etype}: {e}) - loading with the"
+               " built-in transformers implementation instead (mamba/MoE layers run"
+               " without optional kernels)."),
+        "jp": ("  リモートコードを読み込めませんでした ({etype}: {e}) - transformers内蔵の"
+               "実装で読み込みます (mamba/MoE層はオプションカーネル無しで動作)。")},
     "model_loaded_dtype": {"en": "  Model loaded in {dt} (parameters: {n}B)",
                            "jp": "  モデルを {dt} で読み込みました (パラメータ数: {n}B)"},
     "model_load_fail_dtype": {"en": "  Loading in {dt} failed: {etype}: {e}",
@@ -92,6 +98,20 @@ _CATALOG: dict[str, dict[str, str]] = {
                "空きは{avail:.1f}GBしかありません。専門家をINT4化し、attention/共有専門家のみを"
                "摂動します (対象から除外した専門家ブロック: {n})。メモリが十分な環境では"
                "従来どおり専門家も摂動対象になります。")},
+    "emb_int4_auto": {
+        "en": ("  [Memory auto-adjust] {n} huge embedding table(s) ({gb:.1f}GB in bf16, "
+               "e.g. the PLE n-gram embeddings of Qwen4-35B-A3B) cannot be kept in bf16 "
+               "with {avail:.1f}GB free - loading them as INT4 with on-the-fly row "
+               "dequantization. Perturbation targets and lm_head are unaffected."),
+        "jp": ("  [メモリ自動調整] 巨大な埋め込みテーブル {n}件 (bf16で{gb:.1f}GB。"
+               "Qwen4-35B-A3BのPLE n-gram埋め込み等) は空き{avail:.1f}GBではbf16のまま"
+               "保持できません - INT4で読み込み、参照時に行単位の復号を行います。"
+               "摂動対象・lm_headには影響しません。")},
+    "emb_prealloc_conflict": {
+        "en": ("Shard-part layout conflict for a huge embedding table (key: {key}). "
+               "Falling back to the standard loader."),
+        "jp": ("巨大埋め込みテーブルのシャード分割レイアウトが競合しました (キー: {key})。"
+               "標準ロードへフォールバックします。")},
     "stream_fallback": {"en": "  Falling back to standard loading (watch memory)",
                         "jp": "  一括読み込みへフォールバックします (メモリに注意してください)"},
     "stream_meta_left": {"en": "{n} parameters still unassigned after streaming load (e.g. {ex}) - falling back to standard load.",
@@ -118,6 +138,12 @@ _CATALOG: dict[str, dict[str, str]] = {
         "en": "  Tokenizer: the transformers regex warning is a false positive for this tokenizer "
               "(pre-tokenizer is not the buggy Mistral Split); warning suppressed.",
         "jp": "  トークナイザ: transformersの正規表現警告は本トークナイザには無関係の誤検知のため抑制しました。"},
+    "remote_docstring_noise": {
+        "en": "  Remote code: suppressed {n} transformers docstring-validation messages "
+              "([ERROR] ... not documented - notes for the model author; no effect on "
+              "loading or inference).",
+        "jp": "  リモートコード: transformersのdocstring検証メッセージ ([ERROR] not documented, "
+              "{n}件) はモデル作者向けの指摘で読み込み・推論に影響しないため抑制しました。"},
     "kernel_fallback_note": {
         "en": "  Note: optimized kernels (flash-linear-attention / causal-conv1d) not installed - "
               "reference PyTorch kernels are used (correct but slower). Hide-able noise suppressed.",
@@ -307,6 +333,58 @@ _CATALOG: dict[str, dict[str, str]] = {
                     "jp": "huggingface_hubが未導入です (pip install huggingface_hub)。"
                           "ローカルのモデルディレクトリを直接指定することでも実行できます。"},
     "dir_no_config": {"en": "Directory {d} has no config.json.", "jp": "ディレクトリ {d} にconfig.jsonが見つかりません。"},
+
+    # ---------------------------------------------------------------- Mistral original format (v5)
+    "mistralorig_detected": {
+        "en": "  Mistral original distribution format detected (params.json + consolidated-*.safetensors, no config.json).",
+        "jp": "  Mistralオリジナル配布形式を検出しました (params.json + consolidated-*.safetensors、config.jsonなし)。"},
+    "mistralorig_converting": {
+        "en": "  Converting to HuggingFace layout: {src} -> {dst} (source is not modified)",
+        "jp": "  HuggingFace形式へ変換します: {src} -> {dst} (元モデルは変更しません)"},
+    "mistralorig_shard": {
+        "en": "    {src} -> {dst} (tensors mapped so far: {n})",
+        "jp": "    {src} -> {dst} (ここまでの変換テンソル数: {n})"},
+    "mistralorig_kind_classic": {
+        "en": "classic dense Mistral architecture (model_type=mistral, loadable)",
+        "jp": "従来型dense Mistralアーキテクチャ (model_type=mistral、読み込み可能)"},
+    "mistralorig_kind_novel": {
+        "en": "next-gen hybrid architecture (Mistral 5 family; config preserved as model_type=mistral_large5)",
+        "jp": "新世代ハイブリッドアーキテクチャ (Mistral 5系; configはmodel_type=mistral_large5として保存)"},
+    "mistralorig_tok_converted": {
+        "en": "tekken tokenizer converted to tokenizer.json (mistral_common available)",
+        "jp": "tekkenトークナイザをtokenizer.jsonへ変換しました (mistral_common利用可)"},
+    "mistralorig_tok_kept": {
+        "en": "tekken.json copied as-is (install mistral_common for tokenizer.json generation; "
+              "transformers>=5 can consume tekken.json directly when mistral_common is installed)",
+        "jp": "tekken.jsonをそのままコピーしました (tokenizer.json生成にはmistral_commonが必要。"
+              "transformers>=5はmistral_common導入済みならtekken.jsonを直接読めます)"},
+    "mistralorig_tok_none": {
+        "en": "no tekken.json found in the source model",
+        "jp": "元モデルにtekken.jsonが見つかりません"},
+    "mistralorig_no_shards": {
+        "en": "No consolidated-*.safetensors shards in {d}",
+        "jp": "{d} にconsolidated-*.safetensorsシャードが見つかりません"},
+    "mistralorig_unsupported": {
+        "en": "The converted model directory {d} uses model_type '{mt}', which is not implemented "
+              "in the installed transformers. This is the case for Mistral 5 family checkpoints "
+              "(e.g. NemoChonk-Nano-95B-A7B-Preview): they are distributed in Mistral's original "
+              "format for the Mistral vLLM fork, and no transformers implementation exists yet. "
+              "The converted directory is complete (weights renamed per Mistral's official "
+              "mapping, config.json and tekken tokenizer included), so it becomes loadable as "
+              "soon as a transformers/mistral_large5 implementation (or a remote-code "
+              "modeling_*.py with auto_map) is available - then every feature of this tool "
+              "(normal/guard mode, INT4/INT8, offload, export) works on it.",
+        "jp": "変換後ディレクトリ {d} のmodel_type '{mt}' は、インストール済みのtransformersには"
+              "実装がありません。Mistral 5系チェックポイント (NemoChonk-Nano-95B-A7B-Preview等) "
+              "はMistralのvLLMフォーク向けのオリジナル形式で配布されており、現時点でtransformers"
+              "実装が存在しないためです。変換後ディレクトリ自体は完全な状態 (重みはMistral公式の"
+              "マッピングでリネーム済み・config.json・tekkenトークナイザ同梱) なので、transformersが"
+              "mistral_large5を実装するか、リモートコードの modeling_*.py (auto_map付き) を"
+              "ディレクトリへ置けば読み込み可能になります。その時点で本ツールの全機能 "
+              "(通常/ガードモード・INT4/INT8・オフロード・書き出し) がそのまま動作します。"},
+    "mistralorig_reuse": {
+        "en": "  Reusing existing conversion: {dst}",
+        "jp": "  既存の変換結果を再利用します: {dst}"},
 
     # ---------------------------------------------------------------- directions
     "dir_section": {"en": "[Residual directions]", "jp": "[残差方向の計算]"},

@@ -221,6 +221,12 @@ def _probe_hidden_widths(model, tokenizer, device, system_prompt, response_prefi
         chats = [[{"role": "system", "content": system_prompt},
                   {"role": "user", "content": "Hello"}]]
         prompt = tokenizer.apply_chat_template(chats, add_generation_prompt=True, tokenize=False)
+        # [v5] transformers 5.x はバッチ形式呼び出し (会話のリスト) で
+        # 「文字列のリスト」を返す (4.xの単一戻り値と異なる)。単一プロンプトの
+        # 幅測定には先頭要素を使う。この正規化がないと例外で幅検出が常に
+        # 失敗し、均一幅モデル (nemotron_h等) まで混合幅経路に落ちていた。
+        if isinstance(prompt, (list, tuple)):
+            prompt = prompt[0] if prompt else ""
         inputs = tokenizer([prompt + response_prefix], return_tensors="pt").to(device)
         with torch.no_grad():
             out = model(**inputs, use_cache=False, output_hidden_states=True)
@@ -351,8 +357,19 @@ def compute_directions(
                 s = _fisher_salience(mean_bad[comp], mean_good[comp], vb, vg)
                 sal_parts.append(s[:s.shape[0] - 1])   # 末尾の補完行を落とす
             if sal_parts:
-                n_layers = sal_parts[0].shape[0] - 1
-                sal = torch.stack(sal_parts).mean(dim=0)   # (L+1,)
+                # [v5] コンポーネントごとのレイヤ被覆が異なる (nemotron_h系の
+                # ハイブリッドパターン: 末尾レイヤがMambaのみでMoE対象を持たな
+                # い等) 場合、sal_partsの行数が揃わずstackできない。レイヤ境界
+                # ごとに「その境界を被覆するコンポーネントの平均」を取る
+                # (全コンポーネントが同長の従来ケースでは結果は完全に同一)。
+                n_rows = max(int(p.shape[0]) for p in sal_parts)
+                acc = torch.zeros(n_rows)
+                cnt = torch.zeros(n_rows)
+                for p in sal_parts:
+                    acc[:p.shape[0]] += p
+                    cnt[:p.shape[0]] += 1
+                sal = acc / cnt.clamp(min=1.0)   # (境界数,)
+                n_layers = n_rows - 1
                 salience = sal[:n_layers + 1]
             else:
                 salience = torch.zeros(max(1, len(widths)))

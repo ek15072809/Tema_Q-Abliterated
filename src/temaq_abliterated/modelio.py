@@ -20,6 +20,7 @@ Mistral Split が前置されトークナイズが壊れるため、実際のプ
 from __future__ import annotations
 
 import gc
+import io
 import json
 import os
 import re
@@ -49,9 +50,39 @@ SIDECAR_NAMES = [
 
 
 def is_local_model(path_str: str) -> bool:
-    """ローカルディレクトリとして有効なモデルかどうか。"""
+    """ローカルディレクトリとして有効なモデルかどうか。
+
+    [v5] Mistralオリジナル配布形式 (params.json + consolidated-*.safetensors)
+    のディレクトリも「ローカルモデル」として受け付け (読み込み前に
+    mistralorig でHF形式へ変換される)。
+    """
     p = Path(path_str)
-    return p.is_dir() and (p / "config.json").exists()
+    if not p.is_dir():
+        return False
+    if (p / "config.json").exists():
+        return True
+    from .mistralorig import is_mistral_original
+    return is_mistral_original(p)
+
+
+def _maybe_convert_mistral_original(model_dir: Path) -> Path:
+    """[v5] Mistralオリジナル形式をHF形式へ変換する (該当しない場合は素通り)。
+
+    変換先: 元ディレクトリの隣 「<名前>-hf」(既にあれば再利用)。
+    元モデルは一切変更しない。戻り値: 読み込みに使うべきディレクトリ。
+    """
+    from . import mistralorig
+    if not mistralorig.is_mistral_original(model_dir):
+        return model_dir
+    print(tr("mistralorig_detected"))
+    out_dir = model_dir.parent / (model_dir.name + "-hf")
+    if (out_dir / "config.json").exists():
+        print(tr("mistralorig_reuse", dst=str(out_dir)))
+    else:
+        print(tr("mistralorig_converting", src=str(model_dir), dst=str(out_dir)))
+        mistralorig.convert_mistral_original(model_dir, out_dir)
+    mistralorig.ensure_loadable_model(out_dir)
+    return out_dir
 
 
 def resolve_model_dir(model_ref: str, cache_root: Path) -> Path:
@@ -59,9 +90,11 @@ def resolve_model_dir(model_ref: str, cache_root: Path) -> Path:
 
     HFリポジトリIDの場合はすべてのファイルを <cache_root>/hub/<repo> へダウンロードする
     (条件⑪: キャッシュはプロジェクトフォルダ内に集約)。
+    [v5] 解決結果が Mistralオリジナル形式 (NemoChonk系) の場合は
+    HF形式へ変換した隣ディレクトリを返す (変換は初回のみ)。
     """
     if is_local_model(model_ref):
-        return Path(model_ref)
+        return _maybe_convert_mistral_original(Path(model_ref))
 
     # HuggingFaceリポジトリIDとして扱う
     try:
@@ -84,7 +117,7 @@ def resolve_model_dir(model_ref: str, cache_root: Path) -> Path:
         allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model", "*.jinja",
                         "*.py", "README.md", "LICENSE", "LICENSE.md", "LICENSE.txt"],
     )
-    return Path(path)
+    return _maybe_convert_mistral_original(Path(path))
 
 
 def _needs_remote_code(model_dir: Path) -> bool:
@@ -108,6 +141,52 @@ def _needs_remote_code(model_dir: Path) -> bool:
 #: (dict) へ変換する際の、入力埋め込み側のキー正規表現。5.xの展開機能
 #: (get_expanded_tied_weights_keys) が実行時に対象パラメータ名から解決する。
 _REMOTE_EMBED_KEY_RE = r"(?:.*\.)?(?:embed_tokens|embedding|tok_embeddings|wte)\.weight"
+
+#: [v5.0.2] transformers 5.x の auto_docstring が ``print()`` で stdout へ直接
+#: 出す docstring検証メッセージ ([ERROR] `x` is part of Y.forward's signature,
+#: but not documented. ...) の識別子。
+_AUTO_DOCSTRING_NOISE = "signature, but not documented"
+
+
+class _suppress_auto_docstring_noise:
+    """[v5.0.2] リモートコード取り込み時に transformers 5.x の auto_docstring
+    が stdout へ直接 ``print()`` する「[ERROR] ... not documented」を抑制する。
+
+    ``@auto_docstring`` デコレータ付きのリモートコード (例: ortexvortex/
+    LFM3-1.7B-Agentic-Coding の modeling_lfm3.py) を import すると、
+    forward の docstring に ``past_key_values`` 等の記載が無い旨が
+    「[ERROR]」付きで stdout へ print される。これはモデル作者向けの開発
+    支援メッセージであり、読み込み・推論・INT4化には一切影響しないが、
+    重大なエラーに見えるため抑制する (v3のノイズ抑制方針と同一)。
+
+    揮発性の素の print であるため warnings/logging のフィルタでは捕まえ
+    られないので、stdout を一時差し替えて取得した行のうち、上記パターンに
+    一致する行だけを落とし、それ以外 (「Detected latest last version...」等)
+    はそのまま表示して抑制件数を1行で注記する。例外はそのまま伝播する。
+    """
+
+    def __enter__(self):
+        self._buf = io.StringIO()
+        self._saved = sys.stdout
+        sys.stdout = self._buf
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        sys.stdout = self._saved
+        try:
+            lines = [ln for ln in self._buf.getvalue().splitlines() if ln.strip()]
+            n_noise = 0
+            for ln in lines:
+                if _AUTO_DOCSTRING_NOISE in ln:
+                    n_noise += 1
+                else:
+                    print(ln, file=self._saved)
+            if n_noise:
+                print(tr("remote_docstring_noise", n=n_noise), file=self._saved)
+        except Exception:
+            pass
+        return False
+
 
 
 def _make_mask_compat_wrapper(fn):
@@ -152,8 +231,13 @@ def _apply_remote_code_compat(model_dir: Path):
 
     本関数は auto_map からモデルクラスを解決し、(1) を list→dict 変換、
     (2) をモジュール名前空間のラップで吸収する。変換が不要な形式
-    (5.x向けリモートコード等) の場合は何も変更しない。どの段階の失敗も
-    例外を投げず (既存の読み込み経路を最優先)、解決したクラスを返す。
+    (5.x向けリモートコード等) の場合は何も変更しない。
+
+    [v5.0.1] 戻り値を (クラス, エラー) に変更した: リモートコード自体の
+    読み込み (依存解決) に失敗した場合 (例: nemotron_h系リモートコードの
+    mamba-ssm必須 ImportError) はエラーを投げず (cls=None, err=例外) を
+    返し、呼び出し側がネイティブ実装へのフォールバックを判断できる
+    ようにする。auto_map にモデル参照が無い場合は (None, None)。
     """
     try:
         model_dir = Path(model_dir)
@@ -166,16 +250,27 @@ def _apply_remote_code_compat(model_dir: Path):
                 ref = auto_map[key]
                 break
         if not ref:
-            return None
+            return None, None
         from transformers.dynamic_module_utils import get_class_from_dynamic_module
         try:
-            model_cls = get_class_from_dynamic_module(
-                ref, str(model_dir), trust_remote_code=True)
+            # [v5.0.2] import 時に auto_docstring が素の print で出す docstring
+            # 検証の「[ERROR] ...」(動作に影響しない) を stdout 差し替えで抑制
+            with _suppress_auto_docstring_noise():
+                model_cls = get_class_from_dynamic_module(
+                    ref, str(model_dir), trust_remote_code=True)
         except TypeError:
             # 古いtransformers (4.x) は trust_remote_code 引数を持たない
-            model_cls = get_class_from_dynamic_module(ref, str(model_dir))
-    except Exception:
-        return None
+            try:
+                with _suppress_auto_docstring_noise():
+                    model_cls = get_class_from_dynamic_module(ref, str(model_dir))
+            except Exception as e:  # noqa: BLE001
+                return None, e
+        except Exception as e:  # noqa: BLE001
+            # [v5.0.1] リモートコードの読み込み失敗 (mamba-ssm等の依存不足
+            # ImportError を含む) を上位へ報告する
+            return None, e
+    except Exception as e:  # noqa: BLE001
+        return None, e
 
     # (1) _tied_weights_keys: 4.x形式 (list) → 5.x形式 (dict, 実行時展開)
     try:
@@ -228,7 +323,45 @@ def _apply_remote_code_compat(model_dir: Path):
         _patch_remote_cache_kwarg_collision(model_cls)
     except Exception:
         pass
-    return model_cls
+    return model_cls, None
+
+
+def _native_config_fallback(model_dir: Path):
+    """[v5.0.1] リモートコード (auto_map) が現在の環境で読み込めないモデルを
+    transformers内蔵 (ネイティブ) 実装の設定で読み直す。
+
+    背景: nemotron_h系 (Nemotron-Labs-Cascade-3等) のリポジトリは実装を
+    リモートコード (modeling_nemotron_h.py) として配布しており、その冒頭は
+    ``mamba-ssm`` を無条件で要求する (ImportError)。mamba-ssm非導入環境
+    (Windows・CPU環境等) ではfrom_config/from_pretrainedの両方が必ず
+    失敗する。transformers 5.xはネイティブ実装を内蔵しており、Mamba2層も
+    mamba-ssm無しで動く (PyTorch実装に自動フォールバック) ため、設定
+    (config.json) だけネイティブ側で読み直せば全機能が利用できる。
+
+    リモートコードの設定クラス (4.x系) は ``layers_block_type`` を旧命名
+    ("mamba"/"attention") で返すため、ネイティブ実装に渡すと
+    ``MIXER_TYPES['mamba']`` の KeyError になる。ネイティブ設定クラスは
+    同じconfig.jsonの ``hybrid_override_pattern`` を新命名
+    ("linear_attention"/"full_attention") に変換するため、本関数の戻り値を
+    使えばネイティブ実装を正しく構築できる。
+
+    戻り値: ネイティブ設定 (auto_map除去済み)。当該 model_type のネイティブ
+    実装が存在しない (古いtransformers等) 場合は None (従来どおりリモート
+    経路のエラーとして扱われる)。
+    """
+    try:
+        from transformers import AutoConfig
+        cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=False)
+        # from_config / from_pretrained が auto_map 経由でリモート実装を
+        # 解決し直さないように確実に外す (リモート読み込み失敗の無限再試行
+        # 防止。config.json自体は変更しない)。
+        try:
+            cfg.auto_map = {}
+        except Exception:
+            pass
+        return cfg
+    except Exception:
+        return None
 
 
 def _patch_remote_cache_kwarg_collision(model_cls) -> int:
@@ -481,9 +614,35 @@ def load_model(model_dir: Path, env: EnvReport, eval_dtype: str, device: str) ->
     # [v11.1] auto_map (リモートコード) モデルは読み込み前に互換シムを適用する
     # (transformers 4.x向けリモートコードを5.x環境でも読めるようにする)
     trust_rc = _needs_remote_code(model_dir)
+    remote_err = None
     if trust_rc:
         print(tr("model_remote_code"))
-        _apply_remote_code_compat(model_dir)
+        _remote_cls, remote_err = _apply_remote_code_compat(model_dir)
+    if trust_rc and _remote_cls is None and remote_err is not None \
+            and _native_config_fallback(model_dir) is not None:
+        # [v5.0.1] リモートコード自体が読み込めない (mamba-ssm等の依存不足)
+        # 場合、from_pretrained は全dtype候補で同一のImportErrorで必ず失敗する。
+        # transformers内蔵実装で読めるモデルなら、自前のテンソル割当て経路
+        # (ストリーミングローダの量子化なしモード) で一括読みする —
+        # この経路はチェックポイント鍵のルート接頭辞差し替え (nemotron_h系の
+        # NeMo形式 backbone.* → ネイティブ実装の model.*) にも対応しており、
+        # from_pretrained (鍵名は解決しない) では代替できない。
+        print(tr("model_remote_broken", etype=type(remote_err).__name__,
+                 e=remote_err))
+        last_error: Exception | None = None
+        model = None
+        for dt in candidates:
+            try:
+                model, _reg, _info = load_model_streamed(
+                    model_dir, env, device, quant="none", dtype=dt, verify=True)
+                print(tr("model_loaded_dtype", dt=dt,
+                          n=sum(p.numel() for p in model.parameters()) / 1e9))
+                return model
+            except Exception as e:  # noqa: BLE001
+                last_error = e
+                print(tr("model_load_fail_dtype", dt=dt, etype=type(e).__name__, e=e))
+                model = None
+        raise RuntimeError(tr("model_load_all_fail", last=last_error))
     last_error: Exception | None = None
     for dt in candidates:
         try:
@@ -632,7 +791,9 @@ def fused_target_bytes(model: nn.Module, registry, components: str = "both") -> 
             for tm in tms:
                 if tm.fused and id(tm.module) not in seen:
                     seen.add(id(tm.module))
-                    for attr in ("gate_up_proj", "down_proj"):
+                    # [v5] "up_proj" 追加: NemotronH系 (nemotron_h) の非ゲート
+                    # 融合専門家 (gate_up_proj を持たず up_proj/down_proj のペア)。
+                    for attr in ("gate_up_proj", "down_proj", "up_proj"):
                         t = getattr(tm.module, attr, None)
                         if torch.is_tensor(t):
                             total += t.numel() * t.element_size()
@@ -700,6 +861,104 @@ def _fused_keep_infeasible(model_dir: Path, device: str, fused_gb: float,
         return False
 
 
+def _embedding_int4_budget_gb(device: str, weights_budget_gb: float | None) -> float | None:
+    """[v4.1] 巨大埋め込みのbf16保持可否判定に使う予算 (GB)。
+
+    _fused_keep_infeasible と同一の基準 (CPU: 空きRAM×0.90 /
+    GPU: 空きVRAM×0.82 / オフロード時: 重み予算×0.60)。
+    計測不能の場合は None (既存挙動 = 量子化しない)。
+    """
+    try:
+        from .memguard import ram_available_gb, vram_free_gb
+        if weights_budget_gb is not None and device.startswith("cuda"):
+            return weights_budget_gb * 0.60
+        if device.startswith("cuda"):
+            vfree, _ = vram_free_gb(device)
+            return vfree * 0.82 if vfree > 0 else None
+        avail = ram_available_gb()
+        return avail * 0.90 if avail > 0 else None
+    except Exception:
+        return None
+
+
+def plan_embedding_int4(model: nn.Module, model_dir: Path, device: str,
+                        quant: str = "int4",
+                        weights_budget_gb: float | None = None) -> dict[str, nn.Module]:
+    """[v4.1] bf16のまま保持するとメモリに収まらない巨大埋め込みを選ぶ。
+
+    Qwen4-35B-A3B (qwen4_moe) のPLE n-gram埋め込みは約20.5Bパラメータ
+    (bf16で約41GB) あり、従来の「埋め込みは量子化しない」方針のままだと
+    ストリーミングINT4ロードでもRAMに載らない。本関数は
+    plan_load_strategy の est_int4 (disk×0.30 + margin) と同じ近似で
+    「埋め込みをbf16のまま残した場合の投影メモリ」を計算し、予算を超える
+    巨大埋め込み (EMB_INT4_MIN_BYTES以上) を大きい順にINT4化対象へ切り
+    替える。メモリに余裕がある環境 (巨大埋め込みをbf16のまま載せられる)
+    では何も選ばれないため、既存モデル・既存環境の挙動は一切変わらない。
+
+    lm_head と重み共有 (tie) された埋め込みは出力精度のため対象外。
+
+    戻り値: {named_modules準拠のパス: nn.Embeddingモジュール}
+    """
+    if quant != "int4":
+        return {}
+    try:
+        from .quant4 import EMB_INT4_MIN_BYTES
+    except Exception:
+        return {}
+    lm_weight = None
+    top = model.get_base_model() if hasattr(model, "get_base_model") else model
+    lm = getattr(top, "lm_head", None)
+    if lm is not None:
+        lm_weight = getattr(lm, "weight", None)
+    cands: list[tuple[str, nn.Module, int]] = []
+    for path, mod in model.named_modules():
+        if not isinstance(mod, nn.Embedding):
+            continue
+        w = getattr(mod, "weight", None)
+        if not torch.is_tensor(w):
+            continue
+        if lm_weight is not None and w is lm_weight:
+            continue   # lm_headとtie → 量子化しない
+        nbytes = int(w.numel() * 2)   # bf16換算 (meta骨組みでも形状は使える)
+        if nbytes >= EMB_INT4_MIN_BYTES:
+            cands.append((path, mod, nbytes))
+    if not cands:
+        return {}
+    budget = _embedding_int4_budget_gb(device, weights_budget_gb)
+    if budget is None or budget <= 0:
+        return {}
+    try:
+        from .memguard import model_disk_gb
+        disk = model_disk_gb(model_dir)
+    except Exception:
+        disk = 0.0
+    if disk <= 0:
+        return {}
+    gb = 1024 ** 3
+    cands.sort(key=lambda c: -c[2])
+    emb_all = sum(c[2] for c in cands) / gb
+    kept = emb_all
+    quantized = 0.0
+    chosen: dict[str, nn.Module] = {}
+    for path, mod, nbytes in cands:
+        # 投影メモリ: (disk - 候補埋め込み) × 0.30 + INT4化分 + bf16保持分 + margin
+        projected = (disk - emb_all) * 0.30 + quantized + kept + 0.95
+        if projected <= budget:
+            break
+        chosen[path] = mod
+        quantized += (nbytes / gb) * 0.28
+        kept -= nbytes / gb
+    return chosen
+
+
+#: [v4.1] shard分割テンソルを「部分を全部保持してから連結」ではなく
+#: 事前確保バッファへ書き込むようにする最小サイズ (bf16バイト)。
+#: n-gram埋め込みのような巨大テーブルでは、従来の cat 方式は
+#: 部分 (全体分) + 連結結果 (全体分) の2倍を一時持有するため、
+#: 巨大埋め込みをbf16保持する大メモリ環境でもロードが破綻する。
+_EMB_PREALLOC_MIN_BYTES = 1 * (1024 ** 3)
+
+
 def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                         quant: str = "int4", components: str = "both",
                         group_size: int = 128, dtype: str = "bfloat16",
@@ -765,12 +1024,28 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     # [v11] auto_map (リモートコード) を持つモデルはtrust_remote_codeで読む
     trust_rc = _needs_remote_code(model_dir)
     remote_cls = None
+    remote_err = None
     if trust_rc:
         print(tr("model_remote_code"))
         # [v11.1] transformers 4.x向けリモートコードを現在のtransformersで
         # 読めるようにする互換シム (5.xでの読み込み・forward失敗を修正)
-        remote_cls = _apply_remote_code_compat(model_dir)
-    cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
+        remote_cls, remote_err = _apply_remote_code_compat(model_dir)
+    cfg = None
+    if remote_cls is None and remote_err is not None:
+        # [v5.0.1] リモートコード自体が現在の環境で読み込めない (mamba-ssm等の
+        # 依存不足) 場合: transformers内蔵のネイティブ実装の設定で読み直す。
+        # 例 nemotron_h系はリモートコードが mamba-ssm を必須要求するため
+        # 非導入環境では必ずImportErrorになる。ネイティブ実装は mamba-ssm
+        # 無しで動作 (PyTorch実装) し、同じconfig.jsonから設定を構築できる。
+        native_cfg = _native_config_fallback(model_dir)
+        if native_cfg is not None:
+            print(tr("model_remote_broken", etype=type(remote_err).__name__,
+                     e=remote_err))
+            cfg = native_cfg
+            trust_rc = False   # ネイティブ実装で構築する
+            remote_cls = None
+    if cfg is None:
+        cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=trust_rc)
 
     # --- 1) 骨組みをメタパラメータで構築 (バッファは実テンソル) ---
     # [v4.0.0] default_dtype=tgt_dtype: from_pretrained(dtype=...) と同じ
@@ -825,6 +1100,14 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 registry.map.pop("mlp_down", None)
             print(tr("stream_fused_auto", gb=fused_gb, avail=_avail_gb_for(device),
                      n=n_fused_dropped))
+
+    # --- 2b) [v4.1] 巨大埋め込み (PLE n-gram等) のINT4化計画 ---
+    # Qwen4-35B-A3B (qwen4_moe) のn-gram埋め込みはbf16で約41GBあり、
+    # 量子化しないとストリーミングINT4ロードでもRAMに載らない。
+    # メモリに余裕がある環境では対象が空 (= 従来どおりbf16保持)。
+    emb_int4_mods = plan_embedding_int4(model, model_dir, device, quant=quant,
+                                        weights_budget_gb=weights_budget_gb)
+    n_emb_int4 = 0
 
     # --- 3) シャードを1テンソルずつ読んで割り当て ---
     shard_files = sorted([f for f in os.listdir(model_dir) if f.endswith(".safetensors")])
@@ -881,7 +1164,179 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 cur = nxt
         return cur
 
+    # ------------------------------------------------ [v4.1] 埋め込みshard分割の事前レイアウト
+    # 巨大埋め込みの shard_N 部分 (n-gram埋め込みはチェックポイント上で
+    # 最大128分割) を「全部保持してから連結」すると、部分 (全体分) と
+    # 連結結果 (全体分) の2倍を一時持有する。ここではシャードヘッダを
+    # 事前スキャンして各部分の行オフセットを求め、事前確保バッファへ
+    # 部分ごとに書き込む (INT4化対象はパック済みバッファへ直接パック)。
+    _emb_prealloc: dict[str, dict] = {}   # モジュールパス -> plan
+
+    def _emb_prealloc_plan_for(mod_path: str) -> dict | None:
+        """対象モジュールパスの事前確保計画を作る (初回のみ)。"""
+        if mod_path in _emb_prealloc:
+            plan0 = _emb_prealloc[mod_path]
+            return plan0 or None
+        mod = _walk(mod_path.split("."))
+        if not isinstance(mod, nn.Embedding):
+            _emb_prealloc[mod_path] = {}   # 埋め込みでない: 以降の走査を省く
+            return None
+        w = mod.weight
+        if not torch.is_tensor(w) or w.dim() != 2:
+            _emb_prealloc[mod_path] = {}
+            return None
+        V, D = int(w.shape[0]), int(w.shape[1])
+        bf16_bytes = V * D * 2
+        is_int4 = any(mod is m for m in emb_int4_mods.values())
+        if not is_int4 and bf16_bytes < _EMB_PREALLOC_MIN_BYTES:
+            _emb_prealloc[mod_path] = {}   # 小さい: 従来のcat経路のまま
+            return None
+        from .quant4 import _pick_group
+        pad = D % 2
+        total = D + pad
+        g = _pick_group(total, group_size)
+        ng = total // g
+        P = total // 2
+        if is_int4:
+            packed = torch.empty(V, P, dtype=torch.uint8)
+            scale = torch.empty(V, ng, dtype=torch.float32)
+            plan = {"kind": "int4", "mod_path": mod_path, "V": V, "D": D,
+                    "g": g, "pad": pad, "packed": packed, "scale": scale,
+                    "parts": {}, "done_parts": set(), "filled": 0, "total_rows": 0}
+        else:
+            buf = torch.empty(V, D, dtype=tgt_dtype)
+            plan = {"kind": "bf16", "mod_path": mod_path, "V": V, "D": D,
+                    "buf": buf, "parts": {}, "done_parts": set(),
+                    "filled": 0, "total_rows": 0}
+        _emb_prealloc[mod_path] = plan
+        return plan
+
+    if emb_int4_mods:
+        emb_gb = sum(int(m.weight.numel()) * 2 for m in emb_int4_mods.values()) / (1024 ** 3)
+        print(tr("emb_int4_auto", n=len(emb_int4_mods), gb=emb_gb,
+                 avail=_avail_gb_for(device)))
+
+    def _emb_scan_shard_headers() -> None:
+        """シャードヘッダを事前スキャン (データは読まない): 各shard_N部分の
+        行数を行オフセットへ確定させる。部分がどのシャードファイルに
+        どんな順で現れても、正しい位置へ書き込めるようになる。
+        """
+        for _sf in shard_files:
+            try:
+                with safe_open(str(model_dir / _sf), framework="pt") as _fh:
+                    for _rk in _fh.keys():
+                        _mk = _shard_re.match(_resolve_key_alias(_rk))
+                        if not _mk:
+                            continue
+                        _base = _mk.group("base")
+                        _rest = _mk.group("rest") or ""
+                        # base がモデル木上の埋め込みモジュールパスと一致するか
+                        # (rest は ".weight" のみ対応。qwen4_moe等はこの書式)
+                        if _rest not in (".weight", ""):
+                            continue
+                        plan = _emb_prealloc_plan_for(_base)
+                        if plan is None:
+                            continue
+                        try:
+                            shape = _fh.get_slice(_rk).get_shape()
+                        except Exception:
+                            continue
+                        if len(shape) != 2:
+                            continue
+                        plan["parts"][int(_mk.group("idx"))] = int(shape[0])
+            except Exception:
+                pass
+        # 行オフセットの確定 (idx昇順の累積。連結はdim=0のため)
+        for plan in list(_emb_prealloc.values()):
+            if not isinstance(plan, dict) or not plan:
+                continue
+            off = 0
+            for idx in sorted(plan["parts"].keys()):
+                nrows = plan["parts"][idx]
+                plan["parts"][idx] = (off, nrows)
+                off += nrows
+            plan["total_rows"] = off
+
+    def _emb_prealloc_feed(mod_path: str, idx: int, t: torch.Tensor) -> bool:
+        """shard分割テンソルの1部分を事前確保バッファへ書き込む。消費時 True。"""
+        plan = _emb_prealloc.get(mod_path)
+        if not isinstance(plan, dict) or not plan or idx not in plan["parts"]:
+            return False
+        if idx in plan["done_parts"]:
+            return True   # 重複キー: 破棄
+        off, nrows = plan["parts"][idx]
+        if t.dim() != 2 or int(t.shape[0]) != nrows:
+            return False   # 想定外の形状: 従来経路へ
+        if plan["kind"] == "int4":
+            from .quant4 import pack_into_buffers
+            pack_into_buffers(plan["packed"], plan["scale"], t, off, plan["g"])
+        else:
+            plan["buf"][off:off + nrows] = t.to(tgt_dtype)
+        plan["done_parts"].add(idx)
+        plan["filled"] += nrows
+        return True
+
+    def _build_packed_embedding(plan: dict) -> bool:
+        """[v4.1] パック済みバッファから PackedInt4Embedding を構築して置換する。"""
+        nonlocal n_swap, swapped_bytes, n_emb_int4
+        from .quant4 import PackedInt4Embedding
+        parts = plan["mod_path"].split(".")
+        holder = _walk(parts[:-1])
+        if holder is None:
+            return False
+        new_mod = PackedInt4Embedding.from_packed(
+            plan["packed"], plan["scale"], plan["g"], plan["pad"],
+            plan["V"], plan["D"], device=tgt_device, weight_dtype=tgt_dtype)
+        setattr(holder, parts[-1], new_mod)
+        n_swap += 1
+        n_emb_int4 += 1
+        swapped_bytes += new_mod.memory_bytes()
+        _place_int4_now(new_mod)
+        plan["packed"] = None
+        plan["scale"] = None
+        return True
+
+    def _int4_embedding_from_shard_slice(fh, key: str, group_size_: int):
+        """[v4.1] 埋め込みテンソル (V, D) を行チャンクで読みながらINT4パックする。
+
+        単一キーで保存された巨大埋め込み (shard分割されていない形式) 用。
+        (_int4_from_shard_slice の埋め込み版)
+        """
+        from .quant4 import (_pick_group, pack_into_buffers, _PACK_CHUNK_ELEMS)
+        sl = fh.get_slice(key)
+        shape = sl.get_shape()
+        V, D = int(shape[0]), int(shape[1])
+        pad = D % 2
+        total = D + pad
+        g = _pick_group(total, group_size_)
+        ng = total // g
+        P = total // 2
+        packed = torch.empty(V, P, dtype=torch.uint8)
+        scale = torch.empty(V, ng, dtype=torch.float32)
+        rows = max(1, _PACK_CHUNK_ELEMS // max(1, D))
+        for r0 in range(0, V, rows):
+            r1 = min(V, r0 + rows)
+            t = sl[r0:r1]
+            pack_into_buffers(packed, scale, t, r0, g)
+            del t
+        return packed, scale, g, pad, V, D
+
     pending: dict[int, dict] = {}
+
+    def _nongated_experts_container(container) -> bool:
+        """[v5] 非ゲート融合専門家コンテナ (NemotronHExperts / nemotron_h系) か。
+
+        gate_up_proj (ゲート連結型) も gate_proj (ゲート分割型) も持たず
+        up_proj / down_proj の3Dペアだけを格納するコンテナ。チェックポイント
+        の分割形式は「up_proj単独」でup側が完結する (save_pretrainedの出力書式)。
+        """
+        try:
+            up = getattr(container, "up_proj", None)
+            return (torch.is_tensor(up) and up.dim() == 3
+                    and not torch.is_tensor(getattr(container, "gate_up_proj", None))
+                    and not torch.is_tensor(getattr(container, "gate_proj", None)))
+        except Exception:
+            return False
 
     def _split_experts_complete(stash: dict, E: int) -> bool:
         """[v13] 分割形式の専門家stashが全専門家分揃ったか (即時flushの判定)。
@@ -893,6 +1348,13 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
             return False
         t0 = tensors.get(0, {})
         dn_name = "down_proj" if "down_proj" in t0 else "w2"
+        # [v5] 非ゲート専門家 (NemotronH系): up側は up_proj 単独で完結
+        if _nongated_experts_container(stash.get("container")):
+            for e in range(E):
+                td = tensors.get(e)
+                if not td or dn_name not in td or "up_proj" not in td:
+                    return False
+            return True
         for e in range(E):
             td = tensors.get(e)
             if not td or dn_name not in td:
@@ -921,6 +1383,22 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
             return False
         base_parts = m.group("base").split(".")
         holder = _walk(base_parts)
+        if holder is None and _conv_renamings:
+            # [v5] チェックポイント名がモデル木の名前と異なる場合
+            # (nemotron_h系: backbone.* → model.* リネーム) は、リネーム後の
+            # 基部でもう一度走査する。これがないと変換グループ経路に落ち、
+            # パターン単位のstashが専門家ごとのテンソルを上書きして
+            # 「最後の1専門家だけ」の3Dテンソル (E=1) を作る (v4.1.0と同一
+            # の不具合: forwardが "matrix batch sizes have to match" で失敗)。
+            try:
+                renamed_base, _r_matched = _renamed_and_conv(m.group("base"))
+                if renamed_base and renamed_base != m.group("base"):
+                    holder = _walk(renamed_base.split("."))
+                    if holder is not None:
+                        # 復元 (flush) はリネーム後の基部で行う
+                        base_parts = renamed_base.split(".")
+            except Exception:
+                holder = None
         container = getattr(holder, "experts", None) if holder is not None else None
         if (container is None or not isinstance(container, nn.Module)
                 or not getattr(container, "num_experts", None)):
@@ -969,15 +1447,24 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 dn_name = "down_proj" if "down_proj" in t0 else "w2"
                 have_down = all(e in tensors and dn_name in tensors[e]
                                 for e in range(E))
-                have_gu = all(
-                    e in tensors and (("gate_proj" in tensors[e] and "up_proj" in tensors[e])
-                                      or "gate_up_proj" in tensors[e]
-                                      or ("w1" in tensors[e] and "w3" in tensors[e]))
-                    for e in range(E))
+                # [v5] 非ゲート専門家 (NemotronH系): up側は up_proj 単独で完結
+                nongated = _nongated_experts_container(container)
+                if nongated:
+                    have_gu = all(e in tensors and "up_proj" in tensors[e]
+                                  for e in range(E))
+                else:
+                    have_gu = all(
+                        e in tensors and (("gate_proj" in tensors[e] and "up_proj" in tensors[e])
+                                          or "gate_up_proj" in tensors[e]
+                                          or ("w1" in tensors[e] and "w3" in tensors[e]))
+                        for e in range(E))
                 if not (have_down and have_gu):
                     raise RuntimeError("incomplete split-expert tensors")
                 dn = _stack_split(tensors, dn_name, E)
-                if "gate_up_proj" in tensors[0]:
+                if nongated:
+                    # [v5] up側の3D属性は up_proj (gate_up_proj ではない)
+                    gu = _stack_split(tensors, "up_proj", E)
+                elif "gate_up_proj" in tensors[0]:
                     gu = _stack_split(tensors, "gate_up_proj", E)
                 elif "gate_proj" in tensors[0]:
                     gu = torch.stack([
@@ -991,14 +1478,17 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                 if quant == "int4" and id(container) not in keep:
                     from .quant4 import PackedInt4FusedExperts
                     new_mod = PackedInt4FusedExperts(gu, dn, container.act_fn,
-                                                     device=tgt_device)
+                                                     device=tgt_device,
+                                                     gated=not nongated)
                     setattr(holder, stash["name"], new_mod)
                     n_swap += 1
                     swapped_bytes += new_mod.memory_bytes()
                     _place_int4_now(new_mod)
                 else:
+                    # [v5] 非ゲートの復元先属性は up_proj (NemotronHExperts)
+                    up_attr = "up_proj" if nongated else "gate_up_proj"
                     pdt = None
-                    for attr, val in (("down_proj", dn), ("gate_up_proj", gu)):
+                    for attr, val in (("down_proj", dn), (up_attr, gu)):
                         cur = getattr(container, attr, None)
                         dt = cur.dtype if torch.is_tensor(cur) else None
                         pdt = pdt or dt
@@ -1059,14 +1549,19 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         nonlocal n_swap, swapped_bytes
         try:
             from .quant4 import PackedInt4FusedExperts
-            gp, gs, gg, gpad = stash["packed"]["gate_up_proj"]
+            # [v5] up側テンソル名: ゲート融合型 (Qwen4Exp等) は gate_up_proj、
+            # 非ゲート型 (NemotronH系) は up_proj。
+            gu_key = ("gate_up_proj" if "gate_up_proj" in stash["packed"]
+                      else "up_proj")
+            gated = (gu_key == "gate_up_proj")
+            gp, gs, gg, gpad = stash["packed"][gu_key]
             dp, ds, dg, dpad = stash["packed"]["down_proj"]
-            gu_out, gu_in = stash["dims"]["gate_up_proj"]
+            gu_out, gu_in = stash["dims"][gu_key]
             dn_out, dn_in = stash["dims"]["down_proj"]
             new_mod = PackedInt4FusedExperts.from_packed(
                 gp, gs, gg, gpad, gu_out, gu_in,
                 dp, ds, dg, dpad, dn_out, dn_in,
-                mod.num_experts, mod.act_fn, device=tgt_device)
+                mod.num_experts, mod.act_fn, device=tgt_device, gated=gated)
             setattr(holder, name, new_mod)
             n_swap += 1
             swapped_bytes += new_mod.memory_bytes()
@@ -1095,7 +1590,9 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         parts = (walk_key or key).split(".")
         if quant != "int4" or len(parts) < 3:
             return False
-        if parts[-1] not in ("gate_up_proj", "down_proj"):
+        # [v5] "up_proj" 追加: NemotronH系の非ゲート融合専門家
+        # (gate_up_proj の代わりに up_proj の3Dベア)。
+        if parts[-1] not in ("gate_up_proj", "down_proj", "up_proj"):
             return False
         holder = _walk(parts[:-2])
         mod = getattr(holder, parts[-2], None) if holder is not None else None
@@ -1213,6 +1710,37 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         except Exception:
             return key, None
 
+    # [v5.0.1] ルート接頭辞の異なるチェックポイント対応。nemotron_h系のNeMo形式
+    # チェックポイントはルートが ``backbone.*`` (backbone.embeddings.weight /
+    # backbone.layers.N.mixer.*) だが、transformers内蔵のネイティブ実装のモデル木は
+    # ルートが ``model.*`` になる (リモートコード読み込みならリモート実装側が
+    # backbone.* を持つため鍵名が一致する。ネイティブフォールバック読み込みで
+    # 初めてこの差が現れる)。nemotron_hはtransformersの変換マッピング
+    # (backbone→model の WeightRenaming) を持たないため、自前で差し替える。
+    #
+    # 安全性: 第1セグメントがモデル木のルートに「存在する」鍵は一切変更しない
+    # (= 既存アーキテクチャの挙動は完全に不変)。存在しない場合だけ、第2セグ
+    # メント直下を持つ別ルートへ差し替える (元の鍵は anyway 未割当てで落ちる)。
+    _root_children: dict[str, nn.Module] = dict(model.named_children())
+    _root_alias_memo: dict[str, str] = {}
+
+    def _root_prefix_alias(key: str) -> str:
+        """チェックポイント鍵のルート接頭辞をモデル木に存在する根へ差し替える。"""
+        if key in _root_alias_memo:
+            return _root_alias_memo[key]
+        out = key
+        try:
+            seg = key.split(".")
+            if len(seg) >= 2 and seg[0] not in _root_children:
+                for _rn, _rc in _root_children.items():
+                    if hasattr(_rc, seg[1]):
+                        out = _rn + key[len(seg[0]):]
+                        break
+        except Exception:
+            out = key
+        _root_alias_memo[key] = out
+        return out
+
     def _resolve_key_alias(key: str) -> str:
         """チェックポイント鍵を変換マッピングでモデル側の名前へ替える。
 
@@ -1220,15 +1748,17 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         鍵 (多鍵変換: InklingのNVFP4専門家グループ等) はここでは変換しない
         (リネームが量子化テンソルを誤った経路へ流すことを防ぐため、変換器の
         source pattern に触れた鍵は _try_conversion_group へ回す)。
+        [v5.0.1] 変換マッピングで解決しなかった鍵は、ルート接頭辞差し替え
+        (backbone.* → model.*) のフォールバックを試す。
         """
         if not _conv_renamings and not _conv_converters:
-            return key
+            return _root_prefix_alias(key)
         try:
             renamed, matched = _renamed_and_conv(key)
             if matched is not None:
                 return key   # 変換器グループの鍵: 生のまま渡す
             if renamed == key:
-                return key
+                return _root_prefix_alias(key)
             # 変換後の名前がモデル木に存在するか (meta骨組み上で確認)
             try:
                 model.get_parameter(renamed)
@@ -1310,7 +1840,10 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         生割当て (評価dtypeへ鋳直し) へ流す。
         """
         leaf = full_name.split(".")[-1]
-        if tensor.dim() == 3 and quant == "int4" and leaf in ("gate_up_proj", "down_proj"):
+        # [v5] "up_proj" 追加: NemotronH系の非ゲート融合専門家 (up_proj/
+        # down_proj の3Dペア)。gated判定は _flush_fused_packed 側で行う。
+        if tensor.dim() == 3 and quant == "int4" \
+                and leaf in ("gate_up_proj", "down_proj", "up_proj"):
             parts = full_name.split(".")
             holder = _walk(parts[:-2])
             mod = getattr(holder, parts[-2], None) if holder is not None else None
@@ -1337,6 +1870,11 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         except Exception:
             pass
 
+    # [v4.1] 埋め込みshard分割の事前レイアウト確定 (ヘッダのみ読み取り。
+    # 対象が無ければ何も起こらない - 小さいshard分割テンソルは従来の
+    # cat経路のまま)
+    _emb_scan_shard_headers()
+
     for sf in shard_files:
         with safe_open(str(model_dir / sf), framework="pt") as fh:
             keys = list(fh.keys())
@@ -1360,10 +1898,31 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                             _place_int4_now(new_mod)
                         except Exception:
                             pass  # 変換失敗時は通常割当てへ
-                if not swapped and quant == "int4" and leaf in ("gate_up_proj", "down_proj"):
+                    elif (isinstance(mod, nn.Embedding)
+                          and any(mod is m for m in emb_int4_mods.values())):
+                        # [v4.1] 単一キーで保存された巨大埋め込み (shard分割
+                        # されていない形式): 行チャンクで読みながらINT4パック
+                        try:
+                            p, s, g, pad, V, D = _int4_embedding_from_shard_slice(
+                                fh, raw_key, group_size)
+                            from .quant4 import PackedInt4Embedding
+                            new_mod = PackedInt4Embedding.from_packed(
+                                p, s, g, pad, V, D, device=tgt_device,
+                                weight_dtype=tgt_dtype)
+                            setattr(holder, parts[-2], new_mod)
+                            n_swap += 1
+                            n_emb_int4 += 1
+                            swapped_bytes += new_mod.memory_bytes()
+                            swapped = True
+                            _place_int4_now(new_mod)
+                        except Exception:
+                            pass  # 変換失敗時は通常割当てへ
+                if not swapped and quant == "int4" \
+                        and leaf in ("gate_up_proj", "down_proj", "up_proj"):
                     # [v13] 融合3D専門家: bf16実体を作る前にシャードから直接
                     # INT4パックする (bf16の保持待ち合わせを廃止)
                     # [v4.0.0] 読み取りは素の鍵名・木探索は変換後名で行う
+                    # [v5] up_proj (NemotronH系の非ゲート専門家) も同じ経路で扱う
                     try:
                         if _try_fused_experts_packed(fh, raw_key, walk_key=key):
                             swapped = True
@@ -1373,26 +1932,55 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
                     t = fh.get_tensor(raw_key)
                     m_shard = _shard_re.match(key)
                     if m_shard:
-                        base_key = m_shard.group("base") + (m_shard.group("rest") or "")
-                        shard_groups.setdefault(base_key, {})[int(m_shard.group("idx"))] = t
-                        swapped = True
-                if not swapped and _conv_converters and key == raw_key:
-                    # [v4.0.0] 多鍵変換グループ (InklingのNVFP4専門家等):
-                    # チェックポイント独自命名の量子化テンソル群を変換
-                    # (脱量子化) してモデル側テンソルを得る。リネーム済みの
-                    # 鍵 (エイリアス経路) はここに来ない。
-                    if _try_conversion_group(raw_key, t):
-                        swapped = True
-                        del t
+                        # [v4.1] 巨大埋め込みのshard分割部分: 事前確保バッファへ
+                        # (INT4化対象はパック済みバッファへ直接パック。
+                        #  対象外は従来どおりshard_groupsへ貯めて後で連結)
+                        if _emb_prealloc_feed(m_shard.group("base"),
+                                              int(m_shard.group("idx")), t):
+                            swapped = True
+                            del t
+                        else:
+                            _pl = _emb_prealloc.get(m_shard.group("base"))
+                            if isinstance(_pl, dict) and _pl and _pl.get("filled", 0) > 0:
+                                # 一部Already書き込み済みの計画と衝突: ここで
+                                # 分割すると連結結果が欠損する (無音破損) ので
+                                # ストリーミングを中断して標準ロードへ投げる
+                                del t
+                                raise RuntimeError(
+                                    tr("emb_prealloc_conflict", key=key))
+                            base_key = m_shard.group("base") + (m_shard.group("rest") or "")
+                            shard_groups.setdefault(base_key, {})[int(m_shard.group("idx"))] = t
+                            swapped = True
                 if not swapped and quant == "int4":
                     # 分割形式の専門家テンソル (摂動対象でもstashして3D復元。
                     #   [v13] 1コンテナ分揃った時点で即時flush)
+                    # [v4.1] 多鍵変換グループよりも先に判定する。
+                    # qwen4_moe (Qwen4-35B-A3B) を save_pretrained で保存すると
+                    # 専門家は「experts.{e}.gate_proj/up_proj/down_proj.weight」
+                    # の分割形式になるが、transformersはこれらの鍵に対して
+                    # WeightConverter (gate_proj+up_proj → gate_up_proj) を持つ。
+                    # 従来の順序では変換グループが先に鍵を消費し、パターン単位
+                    # のstashが専門家ごとのテンソルを上書きして「最後の1専門家
+                    # だけ」の3Dテンソル (E=1) を作っていた (forwardが
+                    # "matrix batch sizes have to match"で失敗)。
+                    # _note_split_expert はコンテナのnum_expertsで完了判定する
+                    # 正しい経路のため、こちらを優先する (InklingのNVFP4鍵
+                    # (w13_weight等) は正規表現にマッチしないため影響なし)。
                     if _note_split_expert(key, t):
                         swapped = True
                 elif not swapped and not (leaf == "weight" and quant == "int4"):
                     # int4以外でも分割形式専門家は3D復元が必要
                     if _note_split_expert(key, t):
                         swapped = True
+                if not swapped and _conv_converters and key == raw_key:
+                    # [v4.0.0] 多鍵変換グループ (InklingのNVFP4専門家等):
+                    # チェックポイント独自命名の量子化テンソル群を変換
+                    # (脱量子化) してモデル側テンソルを得る。リネーム済みの
+                    # 鍵 (エイリアス経路) はここに来ない。
+                    # [v4.1] 分割形式専門家 (_note_split_expert) の後に判定。
+                    if _try_conversion_group(raw_key, t):
+                        swapped = True
+                        del t
                 if not swapped:
                     try:
                         _assign(key, t)
@@ -1429,6 +2017,38 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         except Exception as e:  # noqa: BLE001
             print(f"  shard reassembly failed for {base_key}: {type(e).__name__}")
         del shards
+
+    # [v4.1] 巨大埋め込みの事前確保バッファ完成処理:
+    #   - INT4化対象: パック済みバッファから PackedInt4Embedding を構築して
+    #     nn.Embedding を置き換える (bf16実体は一度も作らない)
+    #   - bf16保持対象 (大メモリ環境): 事前確保バッファをそのまま
+    #     weight へ割り当てる (部分保持 + cat の2倍ピークを回避)
+    # 未完成 (チェックポイント破損・スキャン漏れ等) の場合は何もせず meta を
+    # 残す → 下方のmeta_left検査で標準ロードへフォールバックする
+    # (部分適用は無音の値欠損を起こすため、決して行わない)。
+    for plan in list(_emb_prealloc.values()):
+        if not isinstance(plan, dict) or not plan:
+            continue
+        complete = (plan["total_rows"] == plan["V"]
+                    and plan["filled"] >= plan["total_rows"])
+        try:
+            if not complete:
+                plan["buf"] = None
+                plan["packed"] = None
+                plan["scale"] = None
+                continue
+            if plan["kind"] == "int4":
+                _build_packed_embedding(plan)
+            else:
+                mod = _walk(plan["mod_path"].split("."))
+                if isinstance(mod, nn.Embedding):
+                    mod.weight = torch.nn.Parameter(
+                        plan["buf"].to(tgt_device), requires_grad=False)
+                    plan["buf"] = None
+        except Exception:
+            plan["buf"] = None
+            plan["packed"] = None
+            plan["scale"] = None
 
     # 未完成/未処理の専門家stashを解決する
     _flush_pending_experts()
@@ -1509,6 +2129,7 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
         "quant": quant, "n_int4_modules": n_swap,
         "int4_weight_bytes": swapped_bytes,
         "fused_int4_auto": n_fused_dropped,   # [v13] メモリ自動調整で除外した融合専門家数
+        "n_emb_int4": n_emb_int4,   # [v4.1] INT4化した巨大埋め込み数
         "n_target_modules": sum(len(m) for c in registry.components
                                 for m in registry.map[c].values()),
         "offload_load": (load_device is not None and load_device != device),  # [v16]
@@ -1517,7 +2138,9 @@ def load_model_streamed(model_dir: Path, env: EnvReport, device: str = "cpu",
     gc.collect()
     malloc_trim()
     install_lm_head_contiguity_guard(model)
-    print(tr("stream_done", n=n_swap, gb=swapped_bytes / (1024 ** 3)))
+    _emb_note = (f" / INT4-quantized huge embedding tables: {n_emb_int4}"
+                 if n_emb_int4 else "")
+    print(tr("stream_done", n=n_swap, gb=swapped_bytes / (1024 ** 3)) + _emb_note)
     return model, registry, info
 
 

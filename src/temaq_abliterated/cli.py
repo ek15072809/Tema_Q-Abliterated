@@ -237,10 +237,29 @@ def _safetensors_key_map(model, model_dir: Path, registry,
                     try:
                         w = tm.weight()
                         if torch.is_tensor(w):
-                            # base_name が既に完全なパラメータ名 (weight_attr="weight")
+                            # base_name が既に完全なパラメータ名 (weight_attr="weight") の場合
                             candidates += _ckpt_alias(model, base_name, w)
                     except Exception:
                         pass
+                # [v5] リモートコードモデルのフォールバック候補: モデル木の
+                # ルート接頭辞 (model等) とチェックポイントのルート接頭辞
+                # (backbone等) が異なるとき、ルートを差し替えた候補も試す。
+                # nemotron_h系 (NemotronHForCausalLM) はチェックポイントが
+                # backbone.* で保存されるが、リモートコード読み込みでは
+                # transformersの変換マッピング (revert_weight_conversion) が
+                # 解決できないため alias が空になる。直列候補が1つもヒット
+                # しない場合だけ追加するため、既存モデルの挙動は変わらない。
+                if not any(c in all_keys for c in candidates):
+                    _roots = {k.split(".", 1)[0] for k in all_keys}
+                    for c in list(candidates):
+                        r0 = c.split(".", 1)[0]
+                        if not r0:
+                            continue
+                        for alt in _roots:
+                            if alt and alt != r0:
+                                swapped = alt + c[len(r0):]
+                                if swapped in all_keys:
+                                    candidates.append(swapped)
                 hit = False
                 for key in candidates:
                     if key in all_keys:

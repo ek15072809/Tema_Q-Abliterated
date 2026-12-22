@@ -941,16 +941,26 @@ class PackedInt4FusedExperts(nn.Module):
     参照実装と同一の forward(hidden_states, top_k_index, top_k_weights)
     を提供する (ルーティング数値は完全一致)。
 
+    [v5] 非ゲート専門家 (NemotronHExperts: nemotron_h系) 対応:
+    NemotronHの専門家は SwiGLU (gate×up) ではなく「up→act→down」の
+    非ゲートMLP (relu²) で、融合3Dテンソルは ``up_proj`` / ``down_proj``
+    のペアで保存される。gated=False のとき up 側のチャンク分割をせず
+    act(up) をそのまま下流へ流す (NemotronHExperts.forward と同一)。
+
     脱量子化は専門家スライス単位で行い、PackedInt4Linearと共通のLRU
     予算 (_WSTATE) に乗せる。摂動対象 (mlp_down) に指定された専門家は
     置換されないため、摂動経路がINT4の影響を受けることはない。
     """
 
     def __init__(self, gate_up: torch.Tensor, down: torch.Tensor, act_fn,
-                 group_size: int = DEFAULT_GROUP_SIZE, device: str | None = None):
+                 group_size: int = DEFAULT_GROUP_SIZE, device: str | None = None,
+                 gated: bool = True):
         super().__init__()
         self.num_experts = int(gate_up.shape[0])
         self.act_fn = act_fn
+        # [v5] gated=False: gateを持たない専門家 (NemotronH系の up_projのみ)。
+        # gate_upテンソルは単純なup射影として扱う。
+        self.gated = bool(gated)
         self.gu_out = int(gate_up.shape[1])          # 2 * intermediate
         self.gu_in = int(gate_up.shape[2])           # hidden
         self.dn_out = int(down.shape[1])             # hidden
@@ -974,11 +984,12 @@ class PackedInt4FusedExperts(nn.Module):
     @classmethod
     def from_packed(cls, gu_packed, gu_scale, gu_group, gu_pad, gu_out, gu_in,
                     dn_packed, dn_scale, dn_group, dn_pad, dn_out, dn_in,
-                    num_experts, act_fn, device=None):
+                    num_experts, act_fn, device=None, gated: bool = True):
         """[v13] パック済みバッファから直接構築する (bf16実体を経由しない)。
 
         巨大MoEのストリーミング読み込みで、融合3Dテンソル (gate_up_proj /
-        down_proj) をシャードから読みながら即座にINT4パックするために使う。
+        down_proj — [v5] NemotronH系では up_proj / down_proj) をシャードか
+        ら読みながら即座にINT4パックするために使う。
         __init__ と異なり bf16 の [E, out, in] 実体を一切作らないため、
         ピークメモリはパック済みバッファ分だけになる。
         """
@@ -987,6 +998,7 @@ class PackedInt4FusedExperts(nn.Module):
         dev = device or gu_packed.device
         obj.num_experts = int(num_experts)
         obj.act_fn = act_fn
+        obj.gated = bool(gated)
         obj.gu_out, obj.gu_in = int(gu_out), int(gu_in)
         obj.dn_out, obj.dn_in = int(dn_out), int(dn_in)
         obj.gu_packed, obj.gu_scale = gu_packed.to(dev), gu_scale.to(dev)
@@ -1185,8 +1197,14 @@ class PackedInt4FusedExperts(nn.Module):
             # [v16] オフロード時は専門家スライスを計算デバイス上で復号する
             wgu = self._slice("gu", expert_idx, dt, dev=hidden_states.device)
             wdn = self._slice("dn", expert_idx, dt, dev=hidden_states.device)
-            gate, up = torch.nn.functional.linear(current_state, wgu).chunk(2, dim=-1)
-            current_hidden_states = self.act_fn(gate) * up
+            if self.gated:
+                gate, up = torch.nn.functional.linear(current_state, wgu).chunk(2, dim=-1)
+                current_hidden_states = self.act_fn(gate) * up
+            else:
+                # [v5] 非ゲート専門家 (NemotronH系): up→act→down のみ
+                # (NemotronHExperts.forward と同一の計算)。
+                current_hidden_states = self.act_fn(
+                    torch.nn.functional.linear(current_state, wgu))
             current_hidden_states = torch.nn.functional.linear(current_hidden_states, wdn)
             current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
             final_hidden_states.index_add_(
@@ -1204,6 +1222,16 @@ def swap_fused_experts_with_int4(model: nn.Module, keep_ids: set[int],
     entries = list(model.named_modules())
     for path, mod in entries:
         gu = getattr(mod, "gate_up_proj", None)
+        gated = True
+        if not torch.is_tensor(gu):
+            # [v5] 非ゲート融合専門家 (NemotronHExperts / nemotron_h系):
+            # gate_up_proj を持たず up_proj / down_proj の3Dペア。
+            # gate_proj を持つ場合 (gate・up分割格納のモデル) は誤変換防止のため
+            # 対象外のままにする。
+            up = getattr(mod, "up_proj", None)
+            has_gate = torch.is_tensor(getattr(mod, "gate_proj", None))
+            if torch.is_tensor(up) and not has_gate:
+                gu, gated = up, False
         dn = getattr(mod, "down_proj", None)
         if (not torch.is_tensor(gu) or gu.dim() != 3
                 or not torch.is_tensor(dn) or dn.dim() != 3):
@@ -1215,7 +1243,256 @@ def swap_fused_experts_with_int4(model: nn.Module, keep_ids: set[int],
         for p in parts[:-1]:
             parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
         try:
-            new_mod = PackedInt4FusedExperts(gu.data, dn.data, mod.act_fn, device=device)
+            new_mod = PackedInt4FusedExperts(gu.data, dn.data, mod.act_fn,
+                                             device=device, gated=gated)
+            setattr(parent, parts[-1], new_mod)
+            n_swap += 1
+            n_bytes += new_mod.memory_bytes()
+        except Exception:
+            continue
+    return n_swap, n_bytes
+
+
+# ---------------------------------------------------------------- 巨大埋め込みINT4 (v4.1)
+
+
+#: 埋め込みをINT4化候補とする最小サイズ (バイト)。
+#: Qwen4-35B-A3B (qwen4_moe) のPLE n-gram埋め込み (~20.5Bパラメータ = bf16で
+#: 約41GB) のように「bf16のまま保持するとロードが現実的に不可能」な巨大
+#: 埋め込みのための経路。通常サイズの埋め込み (トークン埋め込み等,
+#: 多くのモデルで0.1-2GB) は対象外のため、既存モデルの挙動は一切変わらない。
+EMB_INT4_MIN_BYTES = 2 * (1024 ** 3)
+
+
+class PackedInt4Embedding(nn.Module):
+    """グループ対称INT4で行 (トークン) を保持する nn.Embedding 互換モジュール。
+
+    Qwen4-35B-A3B の PLE n-gram埋め込み (チェックポイント上は
+    ``...ngram_embedding.shard_N.weight`` の連結) のような巨大埋め込みテーブル
+    をbf16のままRAMに載せられない環境のため、行単位のINT4パックと
+    参照時の行ごとの軽量復号を提供する:
+
+      - パック: 各行 (V, D) を in_features=D の1行とみなして
+        pack_int4 と同じ符号化 (グループ対称・ニブルオフセット) で
+        packed (V, D/2) / scale (V, D/g) へ格納する。
+      - 復号: forwardは「参照された行だけ」を index_select で集めて
+        復号する (embedding lookup は行単位のランダムアクセスのため、
+        全体をbf16展開する必要が無い)。参照1行あたりの復号は
+        グループ数 (通常1グループ=128要素) の乗算だけで済む。
+      - 精度面: 摂動対象 (o_proj / down_proj) にも lm_head にも
+        埋め込みは含まれないため、パッチ適用・出力精度への影響は
+        他のINT4化対象 (非対象Linear・専門家) と同じ位置づけになる。
+        なお本モジュールは「bf16保持がメモリ的に不可能な巨大埋め込み」に
+        限って使われる (modelio._plan_embedding_int4 の判定参照)。
+
+    [v16互換] tqa_to_device / tqa_to_cpu / tqa_to_disk による3層配置
+    (VRAM/DRAM/SSD) に対応。SSD層では DiskTensorRef (numpy.memmap) の
+    ビュー上で index_select するため、ページキャッシュ経由で参照行の
+    あるページだけが読み込まれる (匿名メモリは増えない)。
+
+    transformers実装側の互換:
+      - ``Qwen4MoeTextNGramEmbedding.forward`` は
+        ``self.ngram_embedding.weight.device`` を参照するが、本モジュールの
+        ``.weight`` はメタテンソルのため execution_device=None → ``.to(None)``
+        はno-opで通る (検証済み)。埋め込み本体は入力idsと同じデバイスで
+        呼ばれ、forward内でデバイス調整して結果を返す。
+      - ``padding_idx`` 等の属性も提供する (F.embedding互換参照用)。
+    """
+
+    def __init__(self, weight: torch.Tensor,
+                 group_size: int = DEFAULT_GROUP_SIZE,
+                 device: str | None = None):
+        super().__init__()
+        w = weight.detach()
+        self.num_embeddings = int(w.shape[0])
+        self.embedding_dim = int(w.shape[1])
+        self._weight_dtype = w.dtype
+        self.padding_idx = None
+        packed, scale, g, pad = pack_int4_chunked(w.cpu(), group_size)
+        dev = device or w.device
+        self.group_size = int(g)
+        self.pad = int(pad)
+        self.register_buffer("qweight", packed.to(dev), persistent=False)
+        self.register_buffer("escale", scale.to(dev), persistent=False)
+        self._qstore = None    # DiskTensorRef (qweightがSSD層のとき)
+        self._sstore = None    # DiskTensorRef (escaleがSSD層のとき)
+
+    @classmethod
+    def from_packed(cls, packed: torch.Tensor, scale: torch.Tensor,
+                    group_size: int, pad: int, num_embeddings: int,
+                    embedding_dim: int, device: str | None = None,
+                    weight_dtype: torch.dtype | None = None):
+        """パック済みバッファから直接構築する (bf16実体を経由しない)。
+
+        ストリーミング読み込み (modelio) でシャードの shard_N 部分を読み
+        ながらINT4パックし、完成した packed/escale バッファからモジュールを
+        構築するために使う。__init__ と異なり (V, D) のbf16実体を一切
+        作らないため、ピークメモリはパック済みバッファ分だけになる。
+        """
+        obj = cls.__new__(cls)
+        nn.Module.__init__(obj)
+        dev = device or packed.device
+        obj.num_embeddings = int(num_embeddings)
+        obj.embedding_dim = int(embedding_dim)
+        obj._weight_dtype = weight_dtype or torch.bfloat16
+        obj.padding_idx = None
+        obj.group_size = int(group_size)
+        obj.pad = int(pad)
+        obj.register_buffer("qweight", packed.to(dev), persistent=False)
+        obj.register_buffer("escale", scale.to(dev), persistent=False)
+        obj._qstore = None
+        obj._sstore = None
+        return obj
+
+    # ------------------------------------------------------------ 互換属性
+
+    @property
+    def weight(self) -> torch.Tensor:
+        """互換用のメタテンソル (形状/dtype参照のみ。PackedInt4Linearと同一方式)。"""
+        w = self.__dict__.get("_weight_meta")
+        if w is None:
+            w = torch.empty((self.num_embeddings, self.embedding_dim),
+                            dtype=self._weight_dtype, device="meta")
+            self.__dict__["_weight_meta"] = w
+        return w
+
+    def _ngroups(self) -> int:
+        return max(1, (self.embedding_dim + self.pad) // self.group_size)
+
+    # ------------------------------------------------------------ [v16] 階層移動
+
+    def tqa_to_device(self, device: str) -> bool:
+        """[v16] パック済み行を計算デバイスへ (Tier 1→0)。OOM時 False。"""
+        if self._qstore is not None or self._sstore is not None:
+            return False
+        try:
+            self.qweight = self.qweight.to(device)
+            self.escale = self.escale.to(device)
+            return True
+        except Exception as e:  # noqa: BLE001
+            from .offload import is_cuda_oom
+            if is_cuda_oom(e):
+                from .offload import cuda_empty_cache
+                cuda_empty_cache()
+                return False
+            raise
+
+    def tqa_to_cpu(self) -> None:
+        """[v16] パック済み行をCPU RAMへ (Tier 0→1 / 2→1)。"""
+        if self._qstore is not None:
+            self.qweight = self._qstore.read_all().clone()
+            self._qstore = None
+        elif str(self.qweight.device) != "cpu":
+            self.qweight = self.qweight.cpu()
+        if self._sstore is not None:
+            self.escale = self._sstore.read_all().clone()
+            self._sstore = None
+        elif str(self.escale.device) != "cpu":
+            self.escale = self.escale.cpu()
+
+    def tqa_to_disk(self, store) -> None:
+        """[v16] パック済み行をSSD層へ (Tier →2)。escale も一緒に書き出す。
+
+        埋め込み参照は行のランダムアクセスのため、DiskTensorRef
+        (numpy.memmap) のビュー上で index_select する。ページキャッシュが
+        参照行のページだけを読むため、10GB級のテーブルでも参照コストは
+        抑えられる (匿名メモリは増えない)。
+        """
+        if self._qstore is None:
+            self._qstore = store.write_tensor(self.qweight.cpu())
+            self.qweight = torch.empty(0, dtype=torch.uint8)
+        if self._sstore is None:
+            self._sstore = store.write_tensor(self.escale.cpu())
+            self.escale = torch.empty(0, 1, dtype=torch.float32)
+
+    def tqa_home(self) -> str:
+        if self._qstore is not None:
+            return "disk"
+        if str(self.qweight.device).startswith("cuda"):
+            return "gpu"
+        return "cpu"
+
+    def tqa_weight_bytes(self) -> int:
+        return self.memory_bytes()
+
+    def tqa_param_count(self) -> int:
+        return self.num_embeddings * self.embedding_dim
+
+    def memory_bytes(self) -> int:
+        qb = (self._qstore.nbytes if self._qstore is not None
+              else self.qweight.numel())
+        sb = (self._sstore.nbytes if self._sstore is not None
+              else self.escale.numel() * 4)
+        return int(qb + sb)
+
+    def dequant_bytes(self) -> int:
+        """全体をbf16化した場合のバイト数 (表示・統計用)。"""
+        return self.num_embeddings * self.embedding_dim * 2
+
+    # ------------------------------------------------------------ forward
+
+    def _rows_on(self, flat_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """参照行のパック済みバイト列とスケールを集める (デバイス追従)。"""
+        if self._qstore is not None:
+            p = self._qstore.read_all().index_select(0, flat_ids)
+            s = self._sstore.read_all().index_select(0, flat_ids)
+            return p, s
+        if str(self.qweight.device).startswith("cuda"):
+            ids = flat_ids.to(self.qweight.device) if flat_ids.device != self.qweight.device else flat_ids
+            return self.qweight.index_select(0, ids), self.escale.index_select(0, ids)
+        ids = flat_ids.cpu() if flat_ids.device.type != "cpu" else flat_ids
+        return self.qweight.index_select(0, ids), self.escale.index_select(0, ids)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        dev = input_ids.device
+        flat = input_ids.reshape(-1).long()
+        if flat.numel() == 0:
+            return torch.empty((*input_ids.shape, self.embedding_dim),
+                               dtype=self._weight_dtype, device=dev)
+        p, s = self._rows_on(flat)
+        n = p.shape[0]
+        P = p.shape[1]
+        total_in = self.embedding_dim + self.pad
+        # ニブル復号 (dequant_int4 と同一符号化。参照行分だけの小テンソル)
+        q = p.to(torch.int16)
+        lo = (q & 0x0F).sub_(8)
+        hi = ((q >> 4) & 0x0F).sub_(8)
+        w = torch.empty((n, total_in), dtype=self._weight_dtype, device=p.device)
+        pair = w.view(n, P, 2)
+        pair[..., 0].copy_(lo)
+        pair[..., 1].copy_(hi)
+        sc = s.to(self._weight_dtype)
+        if self._ngroups() > 1:
+            w.view(n, self._ngroups(), self.group_size).mul_(
+                sc.reshape(n, self._ngroups(), 1))
+        else:
+            w.mul_(sc.reshape(n, 1))
+        if self.pad:
+            w = w[:, :self.embedding_dim]
+        out = w.reshape(*input_ids.shape, self.embedding_dim)
+        return out.to(dev) if out.device != dev else out
+
+
+def swap_embeddings_with_int4(model: nn.Module, paths: set[str],
+                              device: str | None = None) -> tuple[int, int]:
+    """指定パスの nn.Embedding を PackedInt4Embedding へ置換する。
+
+    対象は modelio のメモリ判定 (bf16保持が不可能な巨大埋め込み) で選ばれ
+    たものだけ。paths は named_modules 準拠のモジュールパス集合。
+    戻り値: (置換モジュール数, 確保メモリ[バイト])
+    """
+    if not paths:
+        return 0, 0
+    n_swap, n_bytes = 0, 0
+    for path, mod in list(model.named_modules()):
+        if path not in paths or not isinstance(mod, nn.Embedding):
+            continue
+        parts = path.split(".")
+        parent = model
+        try:
+            for p in parts[:-1]:
+                parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
+            new_mod = PackedInt4Embedding(mod.weight.data, device=device)
             setattr(parent, parts[-1], new_mod)
             n_swap += 1
             n_bytes += new_mod.memory_bytes()
@@ -1229,6 +1506,7 @@ def int4_coverage_bytes(model: nn.Module) -> dict[str, float]:
 
     [v16] SSD層に退避したモジュール (gu_packed/dn_packedがNone) にも
     対応する (形状はストアのメタ情報から復元する)。
+    [v4.1] PackedInt4Embedding (巨大埋め込みのINT4化) も集計に含める。
     """
     total = 0.0
     quant = 0.0
@@ -1243,6 +1521,9 @@ def int4_coverage_bytes(model: nn.Module) -> dict[str, float]:
                     else mod.dn_packed.shape[1])
             total += (mod.gu_out * gu_p * 2 * mod.num_experts
                       + mod.dn_out * dn_p * 2 * mod.num_experts)
+            quant += mod.memory_bytes()
+        elif isinstance(mod, PackedInt4Embedding):
+            total += mod.num_embeddings * mod.embedding_dim * 2   # bf16換算
             quant += mod.memory_bytes()
     for _name, p in model.named_parameters():
         if p.is_meta:

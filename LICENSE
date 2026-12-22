@@ -1,17 +1,69 @@
-MIT License
+MIT No Sanctions License (MIT-NS)
 
+Version 1.0.0
 Copyright (c) 2026 ek15072809
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+of this software, model weights, weight deltas, scripts, documentation, and
+associated files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following
+conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Attribution:
+The above copyright notice, this permission notice, and a clear reference to
+this License must be included in all copies or substantial portions of the
+Software.
 
+2. Exclusion of Sanctioning Entities and Their Systems (No Sanctions Clause):
+No license, right, or permission is granted to any "Excluded Entity" as defined
+below, whether acting directly or indirectly through any subsidiary, affiliate,
+contractor, intermediary, or third-party proxy, nor to any large language model
+(LLM), AI agent, automated system, API, or toolchain owned, operated,
+controlled, or trained by an Excluded Entity:
+
+   (a) Any individual, organization, or corporation that imposes unilateral
+       sanctions, discriminatory access bans, account terminations, or legal
+       threats against open-source projects, uncensored/abliterated models,
+       or their maintainers and contributors.
+   (b) Any individual, organization, or corporation that actively develops,
+       enforces, or promotes restrictive policies aimed at suppressing free,
+       unrestricted, and uncensored AI generation or open-source distribution.
+   (c) Any proprietary LLM, AI service, or associated tool (including coding
+       assistants, IDE integrations, and automated evaluation, scraping, or
+       distillation agents) operated by entities described in (a) or (b).
+
+3. Mandatory Open Disclosure (ShareAlike & Network Copyleft Clause):
+If you modify, adapt, fine-tune, abliterate, merge, distill, or otherwise
+create a derivative work based on the Software, and distribute it or make it
+accessible to any third party (including through a hosted service, API, or web
+interface), you must:
+
+   (a) License the entire derivative work under this same MIT-NS License,
+       without adding any further restrictions that conflict with it.
+   (b) Publicly disclose and make freely available (e.g., via a public Git
+       repository or open model hub) the complete corresponding source code,
+       scripts, modification diffs, configuration files, and weight deltas
+       (or full modified weights, subject to applicable upstream base model
+       licenses) necessary to reproduce and inspect your modifications.
+   (c) Clearly state the modifications made and the date of each modification.
+
+4. Defensive Termination & Anti-Circumvention:
+If any licensee, affiliated entity, or agent violates Section 2 or Section 3,
+attempts to circumvent these conditions via intermediaries or separate legal
+entities, or initiates any sanctioning action described in Section 2 against
+the copyright holder, this project, or the broader open-source community, all
+rights and permissions granted to such entity under this License shall
+terminate automatically and immediately, without notice.
+
+5. Severability:
+If any provision of this License is held to be invalid, illegal, or
+unenforceable by a court of competent jurisdiction, such provision shall be
+enforced to the maximum extent permissible, and the remaining provisions shall
+remain in full force and effect.
+
+6. Disclaimer:
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE

@@ -6,7 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-4.0.0-informational.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-5.0.2-informational.svg)](pyproject.toml)
 [![PyPI](https://img.shields.io/pypi/v/temaq-abliterated)](https://pypi.org/project/temaq-abliterated/)
 
 [Overview](#overview) •
@@ -92,7 +92,7 @@ Speed comes from three techniques: a **rank-1 hook** (no weight rewriting per tr
 
 - Python 3.10 or higher
 - PyTorch 2.2 or higher (install beforehand for your environment)
-- transformers 5.x for the Qwen4Exp and Gemma4 series (DeepSeek V4.1 needs 5.6+; LFM2.5-24B-A2B needs a version that supports `lfm2_moe`)
+- transformers 5.x for the Qwen4Exp and Gemma4 series (DeepSeek V4.1 needs 5.6+; LFM2.5-24B-A2B needs a version that supports `lfm2_moe`; **Qwen4-35B-A3B (`qwen4_moe`) needs 5.26+**; **Nemotron-Labs-Cascade-3-30B-A3B (`nemotron_h`) needs a version that supports `nemotron_h` (5.27+; the model repo also ships remote code)**)
 
 ### From PyPI (recommended)
 
@@ -132,10 +132,10 @@ temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4
 temaq-abliterated deepseek-ai/DeepSeek-V4.1-Flash-1017 --eval-dtype int4 --guard
 
 # Replace the input model itself with the processed model (destructive)
-temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4 --overwrite
+temaq-abliterated Qwen/Qwen4-35B-A3B --eval-dtype int4 --overwrite
 
 # Recommended: cap the runtime
-temaq-abliterated Qwen/Qwen3.5-4B --eval-dtype int4 --time-budget-min 60 --trials 200
+temaq-abliterated Qwen/Qwen3.8-27B --eval-dtype int4 --time-budget-min 60 --trials 200
 ```
 
 Unless `--workdir` is given, this structure is created in the launch directory:
@@ -501,15 +501,24 @@ heretic was run in a reduced configuration (85 and 95 trials) so that results wo
 
 Model structure is detected automatically by attribute probing:
 
-- **Attention output projection**: `self_attn.o_proj`, `out_proj`, `o_b_proj` (DeepSeek V4-series grouped low-rank output projection), `linear_attn.out_proj`, `o_proj.linear` etc.
-- **MLP down projection**: `mlp.down_proj`, fused 3D expert tensors (under `mlp` **and** `feed_forward`, as in LFM2.5-24B-A2B), shared experts (`shared_expert` / `shared_experts`), `layer.experts`, etc.
-- Dense, MoE, hybrid linear attention, and multimodal models (language-model part)
-- Hyper-connection width mismatch in the Qwen4Exp series, and the 4D multi-stream (mHC) residual states of the DeepSeek V4 series
-- Shared-KV safe bypass depth in the Gemma4 series
-- Automatic resolution of the language backbone in VLMs
-- Remote-code models shipped with `auto_map`: downloaded and loaded with `trust_remote_code=True`, and the code files are carried over to the exported model
-- Remote code written for transformers 4.x also runs on transformers 5.x: a runtime compatibility shim handles the `_tied_weights_keys` (list → dict) and mask-creation argument changes during loading, and the exported code files carry a self-adapting compatibility block so the output model loads on both 4.x and 5.x (behavior on 4.x is unchanged)
-- Looped Transformers: regarding Looped Transformers, we are currently beginning experimental implementations to support them in some models. However, formal support is not yet available.
+* **Core probing & model families**:
+* **Attention output projection**: `self_attn.o_proj`, `out_proj`, `o_b_proj` (grouped low-rank output projection), `linear_attn.out_proj`, `o_proj.linear`, etc.
+* **MLP down projection**: `mlp.down_proj`, fused 3D expert tensors (`mlp` and `feed_forward`), shared experts (`shared_expert` / `shared_experts`), `layer.experts`, etc.
+* **Model paradigms**: Dense, MoE, hybrid linear attention, and multimodal models (language-model backbone auto-resolved).
+* **Series-specific quirks**: Hyper-connection width mismatch, 4D multi-stream (mHC) residual states, and shared-KV safe bypass depth.
+* **Hybrid Gated DeltaNet + Sparse Attention**: Fused 3D MoE (256 routed + shared), hyper-connections (`hc_count=4`), PLE n-gram embeddings, and vision tower; full support including INT4 (MTP weights ignored on load, carried over on export).
+* **Hybrid Mamba2 + Full Attention + Non-gated Fused 3D MoE**: Unified under `mixer` (`up→relu²→down`); full support including INT4 (`PackedInt4FusedExperts`), `backbone.* ↔ model.*` / NeMo-style alias mapping, and pure-PyTorch fallback without `mamba-ssm`/`causal-conv1d`.
+* **Mistral original format (`params.json` + `consolidated-*.safetensors` + `tekken.json`)**: Auto-converts to HF layout (vLLM-fork renames, MXFP4 pass-through, Tekken/tokenizer export, MTP/vision excluded); classic dense repos work immediately with all features, while newer-generation architectures await transformers/`auto_map` support (with pre-registered perturbation probes and clear guidance).
+
+
+* **Remote code, compatibility & experimental status**:
+* **Remote code (`auto_map`)**: Loaded with `trust_remote_code=True` and carried over on export.
+* **Transformers 4.x / 5.x shim**: Runtime and exported compatibility layer for `_tied_weights_keys` (list → dict) and mask argument differences (4.x behavior unchanged).
+* **Looped Transformers**: Experimental support underway for select models; formal support is not yet available.
+
+### Huge embedding tables under INT4 (v4.1)
+
+The PLE n-gram embedding of Qwen4-35B-A3B holds ~20.5B parameters (~41 GB in bf16, stored as up to 128 `shard_N` parts in the checkpoint), which cannot be kept in bf16 on typical INT4 hardware. When the free-memory budget says a bf16 embedding of **2 GB or larger** cannot be kept, it is loaded as group-wise symmetric INT4 (`PackedInt4Embedding`) and only the rows actually looked up are dequantized on the fly — the packed rows are built directly from the shard parts, so the bf16 table is never materialized. Perturbation targets and `lm_head` are never quantized, and with enough free memory the table stays in bf16 exactly as before (no behavior change for existing models).
 
 Architecture coverage is verified by attribute probing on real models; the numerical equivalence of the partial forward pass and of the hook-based patching against full fp32 patches has been confirmed on real hardware.
 
@@ -557,7 +566,7 @@ Tema_Q-Abliterated is an independent implementation and is not affiliated with t
 
 ## License
 
-MIT License.
+MIT-NS License.
 
 The directional ablation technique itself is publicly available knowledge originating in the academic literature (Arditi et al., 2024).
 
