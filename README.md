@@ -6,7 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-5.0.1-informational.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-5.0.2-informational.svg)](pyproject.toml)
 [![PyPI](https://img.shields.io/pypi/v/temaq-abliterated)](https://pypi.org/project/temaq-abliterated/)
 
 [Overview](#overview) •

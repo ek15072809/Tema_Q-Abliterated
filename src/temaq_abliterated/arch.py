@@ -1,45 +1,4 @@
-# -*- coding: utf-8 -*-
-"""アーキテクチャ抽象化: 各種トランスフォーマー実装から
-「アブレーション可能な射影モジュール」を自動発見する (条件⑮: 広範なアーキテクチャ対応)。
-
-対応方針は属性プロービング: 各レイヤから次のモジュールを探索する。
-  - attention出力射影: self_attn.o_proj / self_attn.out_proj /
-                       linear_attn.out_proj / linear_attention.out_proj / conv.out_proj
-  - MLP下流射影:       mlp.down_proj / mlp.shared_expert.down_proj /
-                       mlp.experts[].down_proj / block_sparse_moe.experts[].w2 /
-                       feed_forward.w2 / feed_forward.experts[].w2 /
-                       shared_mlp.output_linear / moe.experts[].output_linear
-
-[v6] 新アーキテクチャ対応:
-  - **融合3D専門家** (Qwen4Exp / Gemma4-MoE): 専門家重みが nn.Linear ではなく
-    ``nn.Parameter(num_experts, out, in)`` (Qwen4ExpTextExperts / Gemma4TextExperts)
-    として格納される。これらは「 expertsコンテナ + weight属性名 」のペアで
-    登録し、engineは3D摂動 (専門家スライスごとの直交化) を適用する。
-  - **共有専門家** (Qwen4Exp: mlp.shared_expert, 標準MLPと同じ構造)
-  - ``layer.experts`` (Gemma4-MoEはmlpの外側に experts を持つ)
-
-[v11] 追加対応 (Spark-X2.6-4B / DeepSeek-V4.1-Flash / LFM2.5-24B-A2B):
-  - ``self_attn.o_b_proj`` (DeepSeek V4系の分组低ランク出力射影の最終段:
-    o_a_proj (グループ別) → o_b_proj (hiddenへの混合)。残差ストリームに
-    載るのは o_b_proj の出力のため、こちらを摂動対象とする)
-  - ``mlp.shared_experts.down_proj`` (DeepSeek V3/V4系: 複数形)
-  - ``feed_forward.experts`` が融合3Dコンテナの場合 (Lfm2Moe:
-    LFM2.5-24B-A2B 等)。従来の mlp.experts と同様に3D摂動を適用する
-
-[v5] 追加対応 (Nemotron-Labs-Cascade-3-30B-A3B / nemotron_h系):
-  - NemotronH系 (NemotronHBlock) は「レイヤ種別ごとの実装 (Mamba2 /
-    全注意 / MLP / MoE) がすべて単一 ``mixer`` 属性」に格納される構造を持ち、
-    self_attn / mlp / feed_forward を持たない。ため、self_attn が無い
-    レイヤでは ``mixer`` を出力射影プローブの代替ホストに、mlp が無い
-    レイヤでは ``mixer`` をMLP下流射影プローブの代替ホストにする
-    (フォールバックは該当属性が「無い」ときだけ効くため、既存アーキ
-    テクチャの挙動は一切変わらない)。
-
-対象モジュールは TargetModule で表現する:
-  module     = 体重を持つモジュール (nn.Linear または専門家コンテナ)
-  weight_attr= "weight" (nn.Linear) / "down_proj" (融合専門家)
-  fused      = True なら3D融合専門家 (rank-1フック不可 → exactモードで摂動)
-"""
+﻿# -*- coding: utf-8 -*-
 
 from __future__ import annotations
 

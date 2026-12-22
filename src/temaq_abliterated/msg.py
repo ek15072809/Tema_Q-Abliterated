@@ -138,6 +138,12 @@ _CATALOG: dict[str, dict[str, str]] = {
         "en": "  Tokenizer: the transformers regex warning is a false positive for this tokenizer "
               "(pre-tokenizer is not the buggy Mistral Split); warning suppressed.",
         "jp": "  トークナイザ: transformersの正規表現警告は本トークナイザには無関係の誤検知のため抑制しました。"},
+    "remote_docstring_noise": {
+        "en": "  Remote code: suppressed {n} transformers docstring-validation messages "
+              "([ERROR] ... not documented - notes for the model author; no effect on "
+              "loading or inference).",
+        "jp": "  リモートコード: transformersのdocstring検証メッセージ ([ERROR] not documented, "
+              "{n}件) はモデル作者向けの指摘で読み込み・推論に影響しないため抑制しました。"},
     "kernel_fallback_note": {
         "en": "  Note: optimized kernels (flash-linear-attention / causal-conv1d) not installed - "
               "reference PyTorch kernels are used (correct but slower). Hide-able noise suppressed.",

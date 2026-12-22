@@ -45,6 +45,10 @@ _MISC_NOISE_SUBSTRINGS = (
     # torch.utils._pytree: Enum定数のregister_constant非推奨 (W0927系)
     "register_constant",
     "torch.utils._pytree",
+    # [v5.0.2] transformers 5.xのキャッシュ引数非推奨の1行告知 (リモート
+    # コードが旧引数 past_key_values を渡すだけで自動的に新引数 cache へ
+    # 読み替えられ動作する。5.40.0で削除予定の予告にすぎない)
+    "cache_params` are deprecated",
 )
 
 
@@ -83,6 +87,10 @@ def suppress_library_noise() -> None:
       fused_recurrent_gated_delta_rule 等が最適化カーネル未導入のため
       リファレンス実装で動く旨の「正しいが遅い」警告) → 抑制し要約1行を出す
     - torch._pytree の Enum register_constant 非推奨警告 → 抑制
+    - [v5.0.2] リモートコードが旧キャッシュ引数 (past_key_values) で
+      transformers 5.xのマスク生成/生成APIを呼んだ際の非推奨警告
+      (FutureWarning / ロガー1行) → 抑制 (自動的に新引数 cache へ読み替え
+      られ、動作は正しい。5.40.0で削除予定の予告にすぎない)
 
     transformers は遅延importされるため、ハンドラは import 前後で変わる。
     この関数はハンドラ単位で冪等であり、モデル読み込み後にも呼ぶこと。
@@ -97,6 +105,14 @@ def suppress_library_noise() -> None:
         warnings.filterwarnings(
             "ignore",
             message=".*is falling back to its reference PyTorch implementation.*")
+        # [v5.0.2] リモートコードが旧キャッシュ引数 (past_key_values) で
+        # transformers 5.xのマスク生成/生成APIを呼んだ際に出る非推奨警告。
+        # 旧引数は自動的に新引数 (cache) へ読み替えられ動作は正しく、
+        # 「5.40.0で削除」の予告にすぎないため表示を抑制する。
+        warnings.filterwarnings(
+            "ignore", message="`past_key_values` is deprecated.*")
+        warnings.filterwarnings(
+            "ignore", message="`cache_params` is deprecated.*")
     f = _shared_filter
 
     # logging経由のもの: 子ロガー (transformers.integrations.hub_kernels 等) の

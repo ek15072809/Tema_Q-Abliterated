@@ -20,6 +20,7 @@ Mistral Split が前置されトークナイズが壊れるため、実際のプ
 from __future__ import annotations
 
 import gc
+import io
 import json
 import os
 import re
@@ -141,6 +142,52 @@ def _needs_remote_code(model_dir: Path) -> bool:
 #: (get_expanded_tied_weights_keys) が実行時に対象パラメータ名から解決する。
 _REMOTE_EMBED_KEY_RE = r"(?:.*\.)?(?:embed_tokens|embedding|tok_embeddings|wte)\.weight"
 
+#: [v5.0.2] transformers 5.x の auto_docstring が ``print()`` で stdout へ直接
+#: 出す docstring検証メッセージ ([ERROR] `x` is part of Y.forward's signature,
+#: but not documented. ...) の識別子。
+_AUTO_DOCSTRING_NOISE = "signature, but not documented"
+
+
+class _suppress_auto_docstring_noise:
+    """[v5.0.2] リモートコード取り込み時に transformers 5.x の auto_docstring
+    が stdout へ直接 ``print()`` する「[ERROR] ... not documented」を抑制する。
+
+    ``@auto_docstring`` デコレータ付きのリモートコード (例: ortexvortex/
+    LFM3-1.7B-Agentic-Coding の modeling_lfm3.py) を import すると、
+    forward の docstring に ``past_key_values`` 等の記載が無い旨が
+    「[ERROR]」付きで stdout へ print される。これはモデル作者向けの開発
+    支援メッセージであり、読み込み・推論・INT4化には一切影響しないが、
+    重大なエラーに見えるため抑制する (v3のノイズ抑制方針と同一)。
+
+    揮発性の素の print であるため warnings/logging のフィルタでは捕まえ
+    られないので、stdout を一時差し替えて取得した行のうち、上記パターンに
+    一致する行だけを落とし、それ以外 (「Detected latest last version...」等)
+    はそのまま表示して抑制件数を1行で注記する。例外はそのまま伝播する。
+    """
+
+    def __enter__(self):
+        self._buf = io.StringIO()
+        self._saved = sys.stdout
+        sys.stdout = self._buf
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        sys.stdout = self._saved
+        try:
+            lines = [ln for ln in self._buf.getvalue().splitlines() if ln.strip()]
+            n_noise = 0
+            for ln in lines:
+                if _AUTO_DOCSTRING_NOISE in ln:
+                    n_noise += 1
+                else:
+                    print(ln, file=self._saved)
+            if n_noise:
+                print(tr("remote_docstring_noise", n=n_noise), file=self._saved)
+        except Exception:
+            pass
+        return False
+
+
 
 def _make_mask_compat_wrapper(fn):
     """transformers 4.x向けリモートコードのマスク生成呼び出しを吸収するラッパ。
@@ -206,12 +253,16 @@ def _apply_remote_code_compat(model_dir: Path):
             return None, None
         from transformers.dynamic_module_utils import get_class_from_dynamic_module
         try:
-            model_cls = get_class_from_dynamic_module(
-                ref, str(model_dir), trust_remote_code=True)
+            # [v5.0.2] import 時に auto_docstring が素の print で出す docstring
+            # 検証の「[ERROR] ...」(動作に影響しない) を stdout 差し替えで抑制
+            with _suppress_auto_docstring_noise():
+                model_cls = get_class_from_dynamic_module(
+                    ref, str(model_dir), trust_remote_code=True)
         except TypeError:
             # 古いtransformers (4.x) は trust_remote_code 引数を持たない
             try:
-                model_cls = get_class_from_dynamic_module(ref, str(model_dir))
+                with _suppress_auto_docstring_noise():
+                    model_cls = get_class_from_dynamic_module(ref, str(model_dir))
             except Exception as e:  # noqa: BLE001
                 return None, e
         except Exception as e:  # noqa: BLE001
